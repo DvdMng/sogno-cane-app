@@ -4,8 +4,11 @@ The plate stands on a flat base at z = 0 (no supports needed: every point
 of the top is held up by the material under it). The top is meshed in
 rings from the centre to the outline, each ring with as many points as
 its length needs for the chosen resolution, consecutive rings stitched by
-a zipper; the outline ring is joined to the base by a vertical wall, and
-the base is a fan from its centre. Every edge belongs to exactly two
+a zipper; the outline ring is joined to the base by a vertical wall (with a 45°
+chamfer at its foot, if asked), and the base is a fan from its centre.
+With subdivision, the top follows the limit surface of a regular control
+net (Catmull-Clark on a regular grid: the uniform bicubic B-spline), so
+the surface is the same at every resolution. Every edge belongs to exactly two
 triangles, all wound counter-clockwise seen from outside, so slicers read
 it as a solid without repair.
 """
@@ -21,9 +24,14 @@ from sogno_cane.print3d.relief import (
     ReliefParams,
     Waves,
     compute_field,
-    heights,
+    effective_chamfer,
+    effective_round,
+    heights_from,
     outline,
     perimeter,
+    _gaussian,
+    radius_ratio,
+    round_edge,
 )
 
 PLA_DENSITY = 1.24           # g / cm3
@@ -68,95 +76,288 @@ def _zipper(inner: np.ndarray, fi: np.ndarray, outer: np.ndarray,
 @dataclass
 class Topology:
     """The mesh without heights: what depends only on the plate's size,
-    outline and resolution. The top vertices come first (x, y and their
-    distance from the outline), then the base ring and the base centre."""
+    outline, resolution and edge shape. The top vertices come first (x, y
+    and their distance from the outline), then the wall ring at the
+    chamfer's height (with a chamfer), the base ring and the base
+    centre."""
 
     x: np.ndarray
     y: np.ndarray
     edge_mm: np.ndarray
     faces: np.ndarray
     top_faces: int
-    outline_xy: np.ndarray
+    outline_xy: np.ndarray          # the top's outline ring, in order
+    rim: np.ndarray                 # indices of that ring
+    base_xy: np.ndarray             # the base ring (inset by the chamfer)
+    chamfer_mm: float
     info: dict
 
     @property
     def n_top(self) -> int:
         return len(self.x)
 
+    @property
+    def wall_faces(self) -> int:
+        return len(self.faces) - self.top_faces - len(self.rim)
 
-def build_topology(width_mm: float, length_mm: float, squareness: float,
-                   resolution_mm: float) -> Topology:
-    res = min(5.0, max(0.25, float(resolution_mm)))
-    a, b, n = width_mm / 2.0, length_mm / 2.0, squareness
+
+EDGE_BAND_MAX_RINGS = 40
+
+
+def _ring_plan(a: float, b: float, n: float, res: float,
+               band_mm: float) -> tuple[int, list[tuple[float, int]]]:
+    """The outline's point count and the rings (rho, points) from the
+    centre out. Within ``band_mm`` of the outline the rings are closer
+    (a third of the resolution), so a rounded edge is drawn smoothly."""
     count = max(24, int(math.ceil(perimeter(a, b, n) / res)))
     rings = max(2, int(math.ceil(max(a, b) / res)))
-    edge = outline(a, b, n, count)                   # unit-fraction ring
-    edge_len = np.hypot(edge[:, 0], edge[:, 1])
-    frac_full = np.arange(count) / count
+    rhos = [k / rings for k in range(1, rings + 1)]
+    if band_mm > 0.0:
+        band = min(0.5, band_mm / min(a, b))
+        fine = max(0.15, res / 3.0) / max(a, b)
+        k = min(EDGE_BAND_MAX_RINGS, int(math.ceil(band / fine)))
+        start = 1.0 - band
+        # No coarse ring just inside the band: two rings almost on top of
+        # each other make slivers that can fold over.
+        coarse = [r for r in rhos if r < start - 0.5 / rings]
+        rhos = coarse + [start + band * j / k for j in range(k + 1)]
+        rhos = [r for r in rhos if r > 1e-9]
+    out = []
+    for i, rho in enumerate(rhos):
+        last = i == len(rhos) - 1
+        m = count if last else max(8, int(round(count * rho)))
+        out.append((rho, m))
+    return count, out
 
-    xs = [np.zeros(1)]
-    ys = [np.zeros(1)]
-    dist = [np.array([min(a, b)])]
-    ring_idx: list[np.ndarray] = []
-    ring_frac: list[np.ndarray] = []
+
+def _support(edge: np.ndarray) -> np.ndarray:
+    """Distance from the centre to each outline point's tangent line
+    (p · outward normal): how far the outline is along its normal."""
+    t = np.roll(edge, -1, axis=0) - np.roll(edge, 1, axis=0)
+    nrm = np.stack([t[:, 1], -t[:, 0]], axis=1)
+    nrm /= np.maximum(np.linalg.norm(nrm, axis=1, keepdims=True), 1e-12)
+    return np.maximum((edge * nrm).sum(1), 1e-6)
+
+
+def _ring_mesh(a: float, b: float, n: float, res: float, band_mm: float):
+    """The top as rings: x, y, distance from the outline, triangles, the
+    outline ring's indices and points."""
+    count, plan = _ring_plan(a, b, n, res, band_mm)
+    edge = outline(a, b, n, count)
+    reach = _support(edge)
+    frac_full = np.arange(count) / count
+    xs, ys, dist = [np.zeros(1)], [np.zeros(1)], [np.array([min(a, b)])]
+    ring_idx, ring_frac = [], []
     start = 1
-    for k in range(1, rings + 1):
-        rho = k / rings
-        m = count if k == rings else max(8, int(round(count * rho)))
+    for k, (rho, m) in enumerate(plan, start=1):
+        last = k == len(plan)
         # Alternate rings start half a step later: better triangles.
-        frac = (np.arange(m) + (0.5 if (k % 2 and k != rings) else 0.0)) / m
-        px = np.interp(frac, frac_full, edge[:, 0], period=1.0)
-        py = np.interp(frac, frac_full, edge[:, 1], period=1.0)
-        if k == rings:
+        frac = (np.arange(m) + (0.5 if (k % 2 and not last) else 0.0)) / m
+        if last:
             px, py = edge[:, 0].copy(), edge[:, 1].copy()
-        reach = np.interp(frac, frac_full, edge_len, period=1.0)
+        else:
+            px = np.interp(frac, frac_full, edge[:, 0], period=1.0)
+            py = np.interp(frac, frac_full, edge[:, 1], period=1.0)
+        h = np.interp(frac, frac_full, reach, period=1.0)
         xs.append(px * rho)
         ys.append(py * rho)
-        dist.append((1.0 - rho) * reach)
+        dist.append((1.0 - rho) * h)
         ring_idx.append(np.arange(start, start + m))
         ring_frac.append(frac)
         start += m
-    x = np.concatenate(xs)
-    y = np.concatenate(ys)
-    d = np.concatenate(dist)
-    n_top = len(x)
-
-    tris = []
-    first = ring_idx[0]
-    tris.append(np.stack([np.zeros(len(first), np.int64), first,
-                          np.roll(first, -1)], axis=1))
-    for k in range(rings - 1):
+    tris = [np.stack([np.zeros(len(ring_idx[0]), np.int64), ring_idx[0],
+                      np.roll(ring_idx[0], -1)], axis=1)]
+    for k in range(len(plan) - 1):
         tris.append(_zipper(ring_idx[k], ring_frac[k],
                             ring_idx[k + 1], ring_frac[k + 1]))
-    top = np.concatenate(tris)
+    return (np.concatenate(xs), np.concatenate(ys), np.concatenate(dist),
+            np.concatenate(tris).astype(np.int64), ring_idx[-1], len(plan))
 
-    # Base: the outline again at z = 0, and its centre.
-    rim_top = ring_idx[-1]
-    base_ring = np.arange(n_top, n_top + count)
-    base_centre = n_top + count
-    t_next = np.roll(rim_top, -1)
+
+def _clamp_res(res: float) -> float:
+    return min(5.0, max(0.25, float(res)))
+
+
+def build_topology(width_mm: float, length_mm: float, squareness: float,
+                   resolution_mm: float, band_mm: float = 0.0,
+                   chamfer_mm: float = 0.0) -> Topology:
+    """The mesh for a plate: rings at the resolution (closer within
+    ``band_mm`` of the outline), the wall (with a chamfer at its foot)
+    and the base."""
+    res = _clamp_res(resolution_mm)
+    a, b, n = width_mm / 2.0, length_mm / 2.0, squareness
+    x, y, d, top, rim, rings = _ring_mesh(a, b, n, res, band_mm)
+    n_top = len(x)
+    count = len(rim)
+    edge = np.stack([x[rim], y[rim]], axis=1)
+    c = max(0.0, float(chamfer_mm))
+    if c > 1e-6:
+        k = radius_ratio(edge[:, 0], edge[:, 1], max(a - c, 1.0),
+                         max(b - c, 1.0), n)
+        base_xy = edge / k[:, None]
+    else:
+        c = 0.0
+        base_xy = edge.copy()
+    t_next = np.roll(rim, -1)
+    walls = []
+    upper = rim
+    if c > 0.0:
+        mid_ring = np.arange(n_top, n_top + count)
+        m_next = np.roll(mid_ring, -1)
+        walls += [np.stack([mid_ring, m_next, t_next], axis=1),
+                  np.stack([mid_ring, t_next, rim], axis=1)]
+        upper, t_next = mid_ring, m_next
+        base_start = n_top + count
+    else:
+        base_start = n_top
+    base_ring = np.arange(base_start, base_start + count)
     b_next = np.roll(base_ring, -1)
-    wall = np.concatenate([
-        np.stack([base_ring, b_next, t_next], axis=1),
-        np.stack([base_ring, t_next, rim_top], axis=1),
-    ])
+    base_centre = base_start + count
+    walls += [np.stack([base_ring, b_next, t_next], axis=1),
+              np.stack([base_ring, t_next, upper], axis=1)]
     base = np.stack([np.full(count, base_centre), b_next, base_ring], axis=1)
-    faces = np.concatenate([top, wall, base]).astype(np.int64)
+    faces = np.concatenate([top] + walls + [base]).astype(np.int64)
     return Topology(x=x, y=y, edge_mm=d, faces=faces, top_faces=len(top),
-                    outline_xy=edge,
+                    outline_xy=edge, rim=rim, base_xy=base_xy,
+                    chamfer_mm=c,
                     info={"resolution_mm": res, "rings": rings,
                           "outline": count})
 
 
+SUBDIVISION_MM = {1: 1.2, 2: 2.0, 3: 3.0}
+"""Control net spacing per subdivision level."""
+
+
+def net_spacing(levels: int) -> float:
+    return SUBDIVISION_MM.get(int(levels), 0.0)
+
+
+def edge_distance(x: np.ndarray, y: np.ndarray, a: float, b: float,
+                  n: float) -> np.ndarray:
+    """Distance of points from the outline, along its normal (0 outside):
+    the gap between the outline and the outline scaled down to pass
+    through the point."""
+    x = np.asarray(x, dtype=np.float64)
+    y = np.asarray(y, dtype=np.float64)
+    rr = radius_ratio(x, y, a, b, n)
+    safe = np.maximum(rr, 1e-9)
+    qx, qy = x / safe, y / safe                     # on the outline
+    gx = np.sign(qx) * np.abs(qx / a) ** (n - 1.0) / a
+    gy = np.sign(qy) * np.abs(qy / b) ** (n - 1.0) / b
+    norm = np.maximum(np.hypot(gx, gy), 1e-12)
+    support = (qx * gx + qy * gy) / norm
+    d = (1.0 - rr) * support
+    d = np.where(rr < 1e-9, min(a, b), d)
+    return np.maximum(d, 0.0)
+
+
+@dataclass
+class ControlNet:
+    """The relief read on a regular grid of ``h`` mm (the field first
+    blurred over about half a cell, so a coarse net does not alias), with
+    each node's distance from the outline. The top is the uniform bicubic
+    B-spline of the nodes' heights: the limit of Catmull-Clark
+    subdivision of a regular net. Its weights are positive and add up to
+    one, so every height of the surface lies between heights of the net:
+    the minimum thickness holds."""
+
+    r: np.ndarray
+    edge: np.ndarray
+    x0: float
+    y0: float
+    h: float
+
+    def weights(self, x: np.ndarray, y: np.ndarray):
+        ny, nx = self.r.shape
+        u = (np.asarray(x) - self.x0) / self.h
+        v = (np.asarray(y) - self.y0) / self.h
+        iu = np.clip(np.floor(u).astype(np.int64), 1, nx - 3)
+        iv = np.clip(np.floor(v).astype(np.int64), 1, ny - 3)
+        tu = np.clip(u - iu, 0.0, 1.0)
+        tv = np.clip(v - iv, 0.0, 1.0)
+        return iu, iv, _bspline(tu), _bspline(tv)
+
+    def evaluate(self, params: ReliefParams, x: np.ndarray,
+                 y: np.ndarray) -> np.ndarray:
+        nodes = heights_from(params, self.r, self.edge)
+        iu, iv, wu, wv = self.weights(x, y)
+        z = np.zeros(len(iu))
+        for j in range(4):
+            for i in range(4):
+                z += wv[j] * wu[i] * nodes[iv - 1 + j, iu - 1 + i]
+        return z
+
+
+def _bspline(t: np.ndarray) -> list[np.ndarray]:
+    t2 = t * t
+    t3 = t2 * t
+    return [(1.0 - t) ** 3 / 6.0,
+            (3.0 * t3 - 6.0 * t2 + 4.0) / 6.0,
+            (-3.0 * t3 + 3.0 * t2 + 3.0 * t + 1.0) / 6.0,
+            t3 / 6.0]
+
+
+def control_net(params: ReliefParams, fld: Field) -> ControlNet:
+    p = params
+    h = net_spacing(p.subdivision)
+    a, b, n = p.width_mm / 2.0, p.length_mm / 2.0, p.squareness
+    xs = np.arange(-a - 3.0 * h, a + 3.0 * h + 1e-9, h)
+    ys = np.arange(-b - 3.0 * h, b + 3.0 * h + 1e-9, h)
+    gx, gy = np.meshgrid(xs, ys)
+    blurred = Field(r=_gaussian(fld.r, 0.4 * h / fld.step), x0=fld.x0,
+                    y0=fld.y0, step=fld.step)
+    r = blurred.sample(gx, gy)
+    edge = edge_distance(gx, gy, a, b, n)
+    return ControlNet(r=r, edge=edge, x0=float(xs[0]), y0=float(ys[0]), h=h)
+
+
+def edge_band(params: ReliefParams) -> float:
+    """How wide the band of closer rings along the outline is: the rounded
+    edge's radius, rounded up to whole millimetres (so a moving control
+    rarely changes the mesh)."""
+    r = effective_round(params)
+    return float(math.ceil(r)) if r > 1e-6 else 0.0
+
+
+def topology_for(params: ReliefParams, res: float) -> Topology:
+    p = params
+    return build_topology(p.width_mm, p.length_mm, p.squareness, res,
+                          edge_band(p), effective_chamfer(p))
+
+
+def top_heights(params: ReliefParams, topo: Topology, fld: Field,
+                net: "ControlNet | None" = None,
+                r: np.ndarray | None = None) -> np.ndarray:
+    """Heights of the top: the relief read from the field (``r``, if
+    already read at the vertices), or with subdivision the limit surface
+    of its control net; then the rounded edge."""
+    p = params
+    if p.subdivision > 0:
+        net = net if net is not None else control_net(p, fld)
+        z = net.evaluate(p, topo.x, topo.y)
+    else:
+        if r is None:
+            r = fld.sample(topo.x, topo.y)
+        z = heights_from(p, r, topo.edge_mm)
+    return round_edge(p, z, topo.edge_mm)
+
+
 def assemble(topo: Topology, z: np.ndarray) -> Mesh:
     """The solid from a topology and the heights of its top vertices."""
-    count = len(topo.outline_xy)
-    vx = np.concatenate([topo.x, topo.outline_xy[:, 0], [0.0]])
-    vy = np.concatenate([topo.y, topo.outline_xy[:, 1], [0.0]])
-    vz = np.concatenate([z, np.zeros(count), [0.0]])
-    mesh = Mesh(vertices=np.stack([vx, vy, vz], axis=1), faces=topo.faces,
+    count = len(topo.rim)
+    parts_xy = [np.stack([topo.x, topo.y], axis=1)]
+    parts_z = [z]
+    if topo.chamfer_mm > 0.0:
+        parts_xy.append(topo.outline_xy)
+        parts_z.append(np.full(count, topo.chamfer_mm))
+    parts_xy += [topo.base_xy, np.zeros((1, 2))]
+    parts_z += [np.zeros(count), [0.0]]
+    xy = np.concatenate(parts_xy)
+    vz = np.concatenate(parts_z)
+    mesh = Mesh(vertices=np.column_stack([xy, vz]), faces=topo.faces,
                 top_faces=topo.top_faces)
     mesh.info = dict(topo.info)
+    mesh.info["wall_faces"] = topo.wall_faces
     return mesh
 
 
@@ -169,24 +370,22 @@ def build_mesh(params: ReliefParams, waves: Waves,
     res = float(resolution_mm if resolution_mm is not None
                 else p.resolution_mm)
     fld = field_ if field_ is not None else compute_field(p, waves)
-    topo = build_topology(p.width_mm, p.length_mm, p.squareness, res)
-    z = heights(p, fld, topo.x, topo.y, topo.edge_mm)
-    return assemble(topo, z)
+    topo = topology_for(p, res)
+    return assemble(topo, top_heights(p, topo, fld))
 
 
 def estimate_triangles(params: ReliefParams,
                        resolution_mm: float | None = None) -> int:
     """The triangle count ``build_mesh`` will give, without building."""
     p = params.clamped()
-    res = float(resolution_mm if resolution_mm is not None
-                else p.resolution_mm)
-    res = min(5.0, max(0.25, res))
+    res = _clamp_res(resolution_mm if resolution_mm is not None
+                     else p.resolution_mm)
     a, b, n = p.width_mm / 2.0, p.length_mm / 2.0, p.squareness
-    count = max(24, int(math.ceil(perimeter(a, b, n) / res)))
-    rings = max(2, int(math.ceil(max(a, b) / res)))
-    ms = [count if k == rings else max(8, int(round(count * k / rings)))
-          for k in range(1, rings + 1)]
-    return ms[0] + sum(ms[k] + ms[k + 1] for k in range(rings - 1))         + 3 * count
+    count, plan = _ring_plan(a, b, n, res, edge_band(p))
+    ms = [m for _rho, m in plan]
+    top = ms[0] + sum(ms[k] + ms[k + 1] for k in range(len(ms) - 1))
+    walls = 4 if p.base_chamfer_mm > 1e-6 else 2
+    return top + (walls + 1) * count
 
 
 # ---------------------------------------------------------------------- #
@@ -296,6 +495,8 @@ def report(mesh: Mesh, bed: tuple[float, float] | None) -> PrintReport:
     )
 
 
-__all__ = ["Topology", "assemble", "build_topology", "Mesh", "PLA_DENSITY", "PrintReport", "build_mesh", "edge_check",
-           "estimate_triangles",
-           "fit_on_bed", "report", "signed_volume"]
+__all__ = ["ControlNet", "Mesh", "PLA_DENSITY", "PrintReport", "Topology",
+           "assemble", "build_mesh", "build_topology", "control_net",
+           "edge_distance", "net_spacing",
+           "edge_band", "edge_check", "estimate_triangles", "fit_on_bed",
+           "report", "signed_volume", "top_heights", "topology_for"]

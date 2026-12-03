@@ -6,6 +6,8 @@
 * ``SectionProfile``: the model cut along its length, with the levels
   that shape it (cime, quota media, valli, spessore minimo, bordo) and the
   width of the fade at the edge, each with a handle.
+* ``EdgeDetail``: the plate's edge at true proportions, with handles
+  for the rounded top edge and the chamfer at the foot.
 * ``PlanView``: the plate seen from above on the printer's bed, with
   handles for width, length and the outline (ellipse → rectangle).
 * ``SignalTimeline``: the whole signal and the stretch of it that draws
@@ -340,6 +342,7 @@ class SectionProfile(_Draggable):
         self.min_mm = 2.0
         self.rim_mm = 4.0
         self.fade_mm = 25.0
+        self.base_chamfer_mm = 0.0
         self._top = 25.0
         self.setMinimumHeight(200)
         self.setFixedHeight(214)
@@ -447,11 +450,16 @@ class SectionProfile(_Draggable):
                                                           a.bottom()))
         # The cut, filled.
         if len(self.s) > 1:
+            c = self.base_chamfer_mm
             poly = QPolygonF()
-            poly.append(QPointF(self._x(self.s[0]), self._y(0)))
+            poly.append(QPointF(self._x(self.s[0] + c), self._y(0)))
+            if c > 0:
+                poly.append(QPointF(self._x(self.s[0]), self._y(c)))
             for s, z in zip(self.s, self.z):
                 poly.append(QPointF(self._x(s), self._y(z)))
-            poly.append(QPointF(self._x(self.s[-1]), self._y(0)))
+            if c > 0:
+                poly.append(QPointF(self._x(self.s[-1]), self._y(c)))
+            poly.append(QPointF(self._x(self.s[-1] - c), self._y(0)))
             p.setPen(QPen(_colour(TEXT, 0.9), 1.2))
             p.setBrush(_colour(TEXT, 0.13))
             p.drawPolygon(poly)
@@ -502,6 +510,127 @@ class SectionProfile(_Draggable):
                    f"sezione lungo la lunghezza · altezze ingrandite "
                    f"× {num(self.exaggeration(), 1)}")
         p.end()
+
+
+# ---------------------------------------------------------------------- #
+# Edge detail                                                            #
+# ---------------------------------------------------------------------- #
+class EdgeDetail(_Draggable):
+    """The last centimetres of the plate's cut at the outline, at true
+    proportions (no vertical enlargement): the rounded top edge, the
+    straight wall and the chamfer at the foot, each with its handle."""
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.u = np.zeros(0)            # distance from the outline, mm
+        self.z = np.zeros(0)
+        self.round_mm = 0.0             # asked for
+        self.round_made = 0.0           # made (limited by the rim)
+        self.chamfer_mm = 0.0
+        self.chamfer_made = 0.0
+        self.setFixedHeight(220)
+
+    def set_profile(self, u, z, round_mm: float, round_made: float,
+                    chamfer_mm: float, chamfer_made: float) -> None:
+        self.u, self.z = np.asarray(u), np.asarray(z)
+        self.round_mm, self.round_made = round_mm, round_made
+        self.chamfer_mm, self.chamfer_made = chamfer_mm, chamfer_made
+        self.update()
+
+    def span(self) -> float:
+        return max(14.0, 3.0 * self.round_made + 6.0)
+
+    def _frame(self):
+        top = float(self.z[self.u <= self.span()].max()) if len(self.z) \
+            else 10.0
+        area = QRectF(16, 10, self.width() - 32, self.height() - 34)
+        k = min(area.width() / self.span(), area.height() / max(top, 1.0))
+        return area, k
+
+    def _pt(self, u: float, z: float) -> QPointF:
+        area, k = self._frame()
+        return QPointF(area.right() - u * k, area.bottom() - z * k)
+
+    def _z_at(self, u: float) -> float:
+        if not len(self.u):
+            return 0.0
+        return float(np.interp(u, self.u, self.z))
+
+    def handles(self) -> dict[str, QPointF]:
+        r = self.round_made
+        return {"edge_round_mm": self._pt(r, self._z_at(r)),
+                "base_chamfer_mm": self._pt(self.chamfer_made, 0.0)}
+
+    def _cursor_for(self, name):
+        return Qt.CursorShape.SizeHorCursor if name else \
+            Qt.CursorShape.ArrowCursor
+
+    def drag(self, name: str, pos: QPointF, start: bool) -> None:
+        area, k = self._frame()
+        u = max(0.0, (area.right() - pos.x()) / k)
+        if name == "edge_round_mm":
+            value = round(min(15.0, u), 1)
+        else:
+            value = round(min(3.0, u), 1)
+        self.changed.emit(name, value)
+
+    def paintEvent(self, event) -> None:  # noqa: N802 - Qt name
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        area, k = self._frame()
+        span = self.span()
+        p.setPen(QPen(_colour(TEXT_DIM, 0.8), 1.0))
+        p.drawLine(QPointF(area.left(), area.bottom()),
+                   QPointF(area.right() + 10, area.bottom()))
+        if len(self.u) > 1:
+            sel = self.u <= span
+            c = self.chamfer_made
+            poly = QPolygonF()
+            poly.append(self._pt(span, 0.0))
+            poly.append(self._pt(c, 0.0))
+            if c > 0:
+                poly.append(self._pt(0.0, c))
+            for u, z in sorted(zip(self.u[sel], self.z[sel])):
+                poly.append(self._pt(float(u), float(z)))
+            poly.append(self._pt(span, self._z_at(span)))
+            p.setPen(QPen(_colour(TEXT, 0.9), 1.2))
+            p.setBrush(_colour(TEXT, 0.13))
+            p.drawPolygon(QPolygonF(list(reversed(list(poly)))))
+        font = _small_font(self, 8.5)
+        hs = self.handles()
+        for name, colour, text in (
+                ("edge_round_mm", ACCENT_CYAN, self._round_label()),
+                ("base_chamfer_mm", ACCENT_PINK, self._chamfer_label())):
+            hot = name in (self._hot, self._grab)
+            _handle(p, hs[name], QColor(colour), hot)
+            p.setFont(_small_font(self, 8.5, True) if hot else font)
+            p.setPen(QColor(colour))
+            row = 0 if name == "edge_round_mm" else 1
+            p.drawText(QRectF(4, 8 + 18 * row, 220, 16),
+                       Qt.AlignmentFlag.AlignLeft, text)
+        # Scale: 5 mm.
+        p.setFont(font)
+        p.setPen(_colour(TEXT_DIM))
+        x0 = area.left()
+        y0 = self.height() - 12
+        p.drawLine(QPointF(x0, y0), QPointF(x0 + 5.0 * k, y0))
+        p.drawText(QRectF(x0 + 5.0 * k + 6, y0 - 8, 200, 16),
+                   Qt.AlignmentFlag.AlignVCenter,
+                   "5 mm · il bordo in scala reale")
+        p.end()
+
+    def _round_label(self) -> str:
+        if self.round_made <= 1e-6 and self.round_mm <= 1e-6:
+            return "spigolo vivo"
+        text = f"arrotondamento {num(self.round_made)} mm"
+        if self.round_made < self.round_mm - 0.05:
+            text += " (massimo)"
+        return text
+
+    def _chamfer_label(self) -> str:
+        if self.chamfer_made <= 1e-6:
+            return "nessuno smusso"
+        return f"smusso {num(self.chamfer_made)} mm"
 
 
 # ---------------------------------------------------------------------- #
@@ -919,5 +1048,6 @@ class HelpBox(QWidget):
         return False
 
 
-__all__ = ["DirectionDial", "FAMILY_A", "FAMILY_B", "HelpBox", "PlanView",
+__all__ = ["DirectionDial", "EdgeDetail", "FAMILY_A", "FAMILY_B", "HelpBox",
+           "PlanView",
            "PresetStrip", "PresetTile", "SectionProfile", "SignalTimeline"]

@@ -70,7 +70,10 @@ from sogno_cane.print3d.relief import (
     _segment,
     bandpass,
     compute_field,
+    effective_chamfer,
+    effective_round,
     heights_from,
+    round_edge,
 )
 from sogno_cane.print3d.solid import build_mesh, estimate_triangles, report
 from sogno_cane.ui.model_view import (
@@ -81,6 +84,7 @@ from sogno_cane.ui.model_view import (
 )
 from sogno_cane.ui.print_widgets import (
     DirectionDial,
+    EdgeDetail,
     HelpBox,
     PlanView,
     PresetStrip,
@@ -156,7 +160,7 @@ SHAPES = (
     ("A4 210 × 297", dict(width_mm=210.0, length_mm=297.0, squareness=9.0)),
 )
 
-STEPS = ("ORIGINE", "ONDE", "RILIEVO", "FORMA", "STAMPA")
+STEPS = ("ORIGINE", "ONDE", "RILIEVO", "FORMA", "BORDO", "STAMPA")
 STEP_HELP = (
     ("Origine delle onde",
      "Scegli da dove vengono le onde: un EEG simulato, una registrazione "
@@ -176,13 +180,16 @@ STEP_HELP = (
      "Scegli un formato o trascina le maniglie della pianta: quelle "
      "azzurre cambiano larghezza e lunghezza, quella rosa porta il "
      "contorno dall'ellisse al rettangolo."),
+    ("Bordo della lastra",
+     "Il bordo in sezione, in scala reale. Trascina la maniglia azzurra per "
+     "arrotondare lo spigolo superiore, la rosa per smussare a 45° lo "
+     "spigolo sul piano di stampa. Sotto: spessore al bordo, raccordo del "
+     "rilievo verso il bordo, spessore minimo."),
     ("Stampa",
      "Scegli la stampante per sapere se il modello entra nel piano, poi la "
      "risoluzione e il formato del file, ed esporta."),
 )
 
-HEIGHT_KEYS = {"mean_mm", "peaks_mm", "valleys_mm", "character", "rim_mm",
-               "fade_mm", "min_mm"}
 SOURCE_KEYS = {"source", "variant"}
 
 
@@ -275,6 +282,30 @@ ROWS = {
                 "La fascia lungo il contorno in cui il rilievo scende allo "
                 "spessore del bordo. A zero il rilievo arriva fino al "
                 "contorno."),
+    "edge_round_mm": ("arrotondamento del bordo", 10, None,
+                      "Arrotonda lo spigolo superiore della lastra con un "
+                      "raccordo circolare di questo raggio. Il raggio non "
+                      "supera lo spessore al bordo meno lo spessore minimo: "
+                      "per un arrotondamento più ampio, alzare lo spessore "
+                      "al bordo."),
+    "base_chamfer_mm": ("smusso alla base", 10,
+                        lambda v: "nessuno" if v <= 0 else mm(v) + " a 45°",
+                        "Smussa a 45° lo spigolo inferiore, sul piano di "
+                        "stampa. Compensa lo schiacciamento del primo strato "
+                        "(«piede d'elefante»): 0,4–0,8 mm bastano di "
+                        "solito."),
+    "subdivision": ("suddivisione", 1,
+                    lambda v: "nessuna" if v < 0.5 else
+                    f"{int(round(v))} · maglia "
+                    + mm({1: 1.2, 2: 2.0, 3: 3.0}[int(round(v))]),
+                    "Come la Subdivision Surface di Blender: la superficie "
+                    "diventa il limite di Catmull-Clark di una maglia di "
+                    "controllo regolare, continua e arrotondata in ogni "
+                    "punto. Le forme grandi restano, i dettagli più piccoli "
+                    "della maglia si fondono. A differenza della levigatura, "
+                    "che ammorbidisce il segnale e lascia le altezze "
+                    "massime, agisce sulla superficie finita. Il numero di "
+                    "triangoli non cambia."),
     "min_mm": ("spessore minimo", 10, mm,
                "Nessun punto è più sottile di così: le valli più profonde "
                "si appiattiscono dolcemente su questo valore."),
@@ -405,7 +436,7 @@ class PrintPanel(QWidget):
         self._step_group = QButtonGroup(self)
         self._step_buttons: list[QPushButton] = []
         for i, name in enumerate(STEPS):
-            b = QPushButton(f"{i + 1} {name}")
+            b = QPushButton(name)
             b.setObjectName("ModeButton")
             b.setCheckable(True)
             b.clicked.connect(lambda _c=False, k=i: self.show_step(k))
@@ -419,7 +450,7 @@ class PrintPanel(QWidget):
         self._steps = QStackedWidget()
         for build in (self._page_source, self._page_waves,
                       self._page_relief, self._page_shape,
-                      self._page_print):
+                      self._page_edge, self._page_print):
             scroll = QScrollArea()
             scroll.setWidgetResizable(True)
             scroll.setFrameShape(QFrame.Shape.NoFrame)
@@ -455,7 +486,8 @@ class PrintPanel(QWidget):
     def _row(self, form: QFormLayout, name: str) -> SliderRow:
         caption, units, show, tip = ROWS[name]
         lo, hi = ReliefParams.RANGES[name]
-        texts = {"balance": self._balance_text}
+        texts = {"balance": self._balance_text,
+                 "edge_round_mm": self._round_text}
         row = SliderRow(lo, hi, units, show or texts[name], "", self)
         row.moved.connect(lambda v, n=name: self._set(n, v))
         form.addRow(caption, row.field)
@@ -647,7 +679,7 @@ class PrintPanel(QWidget):
                         "larghezza del raccordo verso il bordo.")
         form = self._form()
         for name in ("mean_mm", "peaks_mm", "valleys_mm", "character",
-                     "smooth_mm"):
+                     "smooth_mm", "subdivision"):
             self._row(form, name)
         v.addLayout(form)
         v.addStretch(1)
@@ -676,8 +708,26 @@ class PrintPanel(QWidget):
                         "azzurre: larghezza e lunghezza. Maniglia rosa: "
                         "dall'ellisse al rettangolo.")
         form = self._form()
-        for name in ("width_mm", "length_mm", "squareness", "rim_mm",
-                     "fade_mm", "min_mm"):
+        for name in ("width_mm", "length_mm", "squareness"):
+            self._row(form, name)
+        v.addLayout(form)
+        v.addStretch(1)
+
+    def _page_edge(self, page: QWidget) -> None:
+        v = self._page_layout(page)
+        self.edge = EdgeDetail()
+        self.edge.changed.connect(self._set)
+        self.edge.finished.connect(self._commit_now)
+        v.addWidget(self.edge)
+        self.help.watch(self.edge, "bordo",
+                        "Il bordo della lastra in sezione, in scala reale. "
+                        "La maniglia azzurra è il raggio dell'arrotondamento "
+                        "dello spigolo superiore; la rosa è lo smusso a 45° "
+                        "alla base. Fra i due resta sempre almeno mezzo "
+                        "millimetro di parete diritta.")
+        form = self._form()
+        for name in ("edge_round_mm", "base_chamfer_mm", "rim_mm", "fade_mm",
+                     "min_mm"):
             self._row(form, name)
         v.addLayout(form)
         v.addStretch(1)
@@ -852,10 +902,23 @@ class PrintPanel(QWidget):
         wa, wb = min(1.0, 1.0 + v), min(1.0, 1.0 - v)
         return f"{a} {wa * 100:.0f} % · {b} {wb * 100:.0f} %"
 
+    def _round_text(self, v: float) -> str:
+        """The rounded edge's radius; when the rim is too thin for it, the
+        radius actually made."""
+        if v <= 0.0:
+            return "spigolo vivo"
+        probe = ReliefParams(**self._params.to_dict())
+        probe.edge_round_mm = v
+        made = effective_round(probe.clamped())
+        if made < v - 0.05:
+            return f"{mm(made)} (massimo con questo bordo)"
+        return mm(v)
+
     def _caption_value(self, name: str, value) -> str:
         if name in ROWS:
             caption, _u, show, _t = ROWS[name]
-            show = show or {"balance": self._balance_text}[name]
+            show = show or {"balance": self._balance_text,
+                            "edge_round_mm": self._round_text}[name]
             return f"{caption}  {show(value)}"
         if name == "band":
             return "banda  " + BANDS[value][0]
@@ -913,7 +976,7 @@ class PrintPanel(QWidget):
     def _in_gesture(self) -> bool:
         """A control is still in the hand."""
         if any(w._grab for w in (self.dial, self.section, self.plan,
-                                 self.timeline)):
+                                 self.timeline, self.edge)):
             return True
         return any(r.slider.isSliderDown() for r in self.rows.values())
 
@@ -1165,7 +1228,8 @@ class PrintPanel(QWidget):
         self.section.set_values(length_mm=p.length_mm, mean_mm=p.mean_mm,
                                 peaks_mm=p.peaks_mm,
                                 valleys_mm=p.valleys_mm, min_mm=p.min_mm,
-                                rim_mm=p.rim_mm, fade_mm=p.fade_mm)
+                                rim_mm=p.rim_mm, fade_mm=p.fade_mm,
+                                base_chamfer_mm=p.base_chamfer_mm)
         fits = True
         if self._report is not None and self.bed() is not None:
             fits = self._report.bed_fit != "no"
@@ -1260,17 +1324,36 @@ class PrintPanel(QWidget):
         self.view.set_mesh(mesh, self.bed(), reframe=False)
         self.view.dims = self._dims_text(mesh)
         self.view.badge = "bozza"
-        self.section.set_section(*section)
+        self._show_section(*section)
         self.timeline.set_traces(*traces)
 
+    def _show_section(self, s: np.ndarray, z: np.ndarray) -> None:
+        """The section, and its end at the outline for the edge detail."""
+        self.section.set_section(s, z)
+        b = self._params.length_mm / 2.0
+        p = self._params.clamped()
+        sel = s <= 0.0
+        self.edge.set_profile(s[sel] + b, z[sel], p.edge_round_mm,
+                              effective_round(p), p.base_chamfer_mm,
+                              effective_chamfer(p))
+
     def _section(self, builder: Builder, p: ReliefParams, waves, quality):
+        """The model cut along its length (x = 0), with the rounded edge
+        and the subdivided surface as the model has them."""
         from sogno_cane.print3d.builder import quality_step
-        _k, fld = builder.field(p, waves, quality_step(p, quality))
+        p = p.clamped()
         b = p.length_mm / 2.0
-        s = np.linspace(-b, b, 360)
-        r = fld.sample(np.zeros_like(s), s)
-        z = heights_from(p, r, b - np.abs(s))
-        return s, z
+        near = np.linspace(0.0, min(50.0, b / 2.0), 240)
+        s = np.unique(np.concatenate([np.linspace(-b, b, 360),
+                                      -b + near, b - near]))
+        edge = b - np.abs(s)
+        if p.subdivision > 0:
+            net = builder.net(p, waves, quality)
+            z = net.evaluate(p, np.zeros_like(s), s)
+        else:
+            _k, fld = builder.field(p, waves, quality_step(p, quality))
+            z = heights_from(p, fld.sample(np.zeros_like(s), s), edge)
+        return s, round_edge(p, z, edge)
 
     def _traces(self, p: ReliefParams, waves) -> tuple:
         lo, hi = BANDS[p.band][1], BANDS[p.band][2]
@@ -1396,7 +1479,7 @@ class PrintPanel(QWidget):
         self.view.badge = ""
         self.view.update()
         if job.section is not None:
-            self.section.set_section(*job.section)
+            self._show_section(*job.section)
         if job.envelopes is not None:
             self.timeline.set_signal(*job.envelopes)
         if job.traces is not None:

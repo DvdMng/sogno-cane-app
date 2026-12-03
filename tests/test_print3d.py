@@ -54,9 +54,18 @@ def _printable(mesh, params):
     assert v[:, 2].min() >= -1e-9                       # nothing under the bed
     top_ids = np.unique(mesh.faces[:mesh.top_faces])
     assert v[top_ids, 2].min() >= params.min_mm - 1e-6
-    # The base: every vertex not on the top lies on the bed.
+    # Every vertex not on the top lies on the bed, or on the ring where
+    # the chamfer at the foot of the wall begins.
     others = np.setdiff1d(np.arange(len(v)), top_ids)
-    assert np.allclose(v[others, 2], 0.0)
+    on_bed = np.isclose(v[others, 2], 0.0)
+    from sogno_cane.print3d.relief import effective_chamfer
+    chamfer = effective_chamfer(params)
+    on_chamfer = np.isclose(v[others, 2], chamfer)
+    assert (on_bed | on_chamfer).all()
+    # The wall keeps a straight part between the rounded edge and the
+    # chamfer.
+    rim_z = v[np.unique(mesh.faces[:mesh.top_faces])][:, 2]
+    assert rim_z.min() >= chamfer + 0.5 - 1e-6
     # Volume from the mesh matches footprint x mean height, roughly.
     assert signed_volume(v, mesh.faces) > 0
     return r
@@ -78,7 +87,10 @@ def test_extreme_shapes_are_closed_manifold_solids(waves, width, length,
                      mean_mm=40 if hi else 3, peaks_mm=25 if hi else 0,
                      valleys_mm=25, character=1 if hi else -1,
                      smooth_mm=0 if hi else 10, warp_mm=30 if hi else 0,
-                     min_mm=0.6 if hi else 10, resolution_mm=3.0)
+                     min_mm=0.6 if hi else 10, resolution_mm=3.0,
+                     edge_round_mm=15 if hi else 0,
+                     base_chamfer_mm=3 if hi else 0,
+                     subdivision=3 if hi else 0)
     _printable(build_mesh(p, waves), p.clamped())
 
 
@@ -689,4 +701,155 @@ def test_the_help_explains_the_control_under_the_pointer(app, tmp_path):
     assert "spessore minimo" in panel.help.text.text()
     QApplication.sendEvent(field, QEvent(QEvent.Type.Leave))
     assert "RILIEVO" in panel.help.title.text()
+    panel.close()
+
+
+# ---------------------------------------------------------------------- #
+# Edges and subdivision                                                  #
+# ---------------------------------------------------------------------- #
+def test_rounded_edge_is_a_quarter_circle(waves):
+    from sogno_cane.print3d.relief import effective_round
+
+    p = ReliefParams(rim_mm=8.0, edge_round_mm=4.0, fade_mm=30.0,
+                     mean_mm=8.0, peaks_mm=0.0, valleys_mm=0.0,
+                     resolution_mm=1.0)
+    mesh = build_mesh(p, waves)
+    _printable(mesh, p)
+    assert effective_round(p) == pytest.approx(4.0)
+    v = mesh.vertices
+    from sogno_cane.print3d.solid import edge_distance
+    top = np.unique(mesh.faces[:mesh.top_faces])
+    d = edge_distance(v[top, 0], v[top, 1], 90.0, 150.0, 2.0)
+    z = v[top, 2]
+    # On the outline: rim - r; within the radius: the circle.
+    from sogno_cane.print3d.relief import edge_height
+    low = edge_height(p) - 4.0              # the rim, held over the floor
+    assert z[d < 1e-6].max() == pytest.approx(low, abs=1e-6)
+    band = (d > 0.3) & (d < 3.7)
+    circle = low + np.sqrt(16.0 - (4.0 - d[band]) ** 2)
+    assert np.abs(z[band] - circle).max() < 0.01
+    # More rings near the outline, so the arc is drawn smoothly.
+    near = ((d > 0.0) & (d < 4.0)).sum()
+    assert near > 4 * mesh.info["outline"]
+
+
+def test_rounded_edge_never_breaks_the_minimum_or_the_wall(waves):
+    from sogno_cane.print3d.relief import effective_round
+
+    p = ReliefParams(rim_mm=3.0, min_mm=2.0, edge_round_mm=10.0,
+                     base_chamfer_mm=1.0, resolution_mm=2.0)
+    from sogno_cane.print3d.relief import edge_height
+    assert effective_round(p) == pytest.approx(edge_height(p) - 2.0)
+    _printable(build_mesh(p, waves), p)
+    from sogno_cane.print3d.relief import effective_chamfer
+    # A rim of 1 mm: the chamfer shrinks to leave 0.5 mm of straight wall.
+    p = ReliefParams(rim_mm=1.0, min_mm=0.6, edge_round_mm=5.0,
+                     base_chamfer_mm=3.0, resolution_mm=2.0).clamped()
+    assert effective_round(p) == 0.0
+    assert effective_chamfer(p) == pytest.approx(edge_height(p) - 0.5)
+    _printable(build_mesh(p, waves), p)
+
+
+def test_chamfer_at_the_base(waves):
+    p = ReliefParams(base_chamfer_mm=1.5, resolution_mm=1.5)
+    mesh = build_mesh(p, waves)
+    _printable(mesh, p)
+    v = mesh.vertices
+    base = v[np.isclose(v[:, 2], 0.0)]
+    ring = v[np.isclose(v[:, 2], 1.5)]
+    # The footprint is the outline set in by the chamfer (45°).
+    assert np.ptp(base[:, 0]) == pytest.approx(180.0 - 3.0, abs=0.05)
+    assert np.ptp(base[:, 1]) == pytest.approx(300.0 - 3.0, abs=0.05)
+    assert np.ptp(ring[:, 0]) == pytest.approx(180.0, abs=0.05)
+    assert mesh.triangle_count == estimate_triangles(p)
+
+
+@pytest.mark.parametrize("level", [1, 2, 3])
+def test_subdivision_smooths_without_seams_and_stays_printable(waves, level):
+    from sogno_cane.print3d.solid import control_net, edge_distance
+
+    p0 = ReliefParams(resolution_mm=1.0)
+    p = ReliefParams(resolution_mm=1.0, subdivision=level)
+    m0, m = build_mesh(p0, waves), build_mesh(p, waves)
+    _printable(m, p)
+    assert np.array_equal(m.faces, m0.faces)          # same triangles
+    z0, z = m0.vertices[:, 2], m.vertices[:, 2]
+    top = np.unique(m.faces[:m.top_faces])
+
+    def roughness(zz):
+        f = m.faces[:m.top_faces]
+        e = np.concatenate([f[:, [0, 1]], f[:, [1, 2]]])
+        return float(np.abs(zz[e[:, 0]] - zz[e[:, 1]]).mean())
+
+    assert roughness(z) < roughness(z0)
+    assert np.abs(z[top] - z0[top]).mean() < 2.5      # the forms remain
+    # The surface is the net's, whatever the mesh: a coarse mesh lies on
+    # the same surface (read from the same field).
+    pc = ReliefParams(resolution_mm=2.5, subdivision=level)
+    fld = compute_field(p, waves)
+    coarse = build_mesh(pc, waves, field_=fld)
+    net = control_net(p, fld)
+    cv = coarse.vertices[np.unique(coarse.faces[:coarse.top_faces])]
+    inner = edge_distance(cv[:, 0], cv[:, 1], 90.0, 150.0, 2.0) > 30
+    assert np.allclose(net.evaluate(p, cv[inner, 0], cv[inner, 1]),
+                       cv[inner, 2])
+
+
+def test_bspline_weights_are_a_partition_of_unity():
+    from sogno_cane.print3d.solid import _bspline
+
+    t = np.linspace(0.0, 1.0, 101)
+    w = np.array(_bspline(t))
+    assert (w >= -1e-12).all()
+    assert np.allclose(w.sum(0), 1.0)
+
+
+def test_old_parameter_files_load_with_sharp_edges():
+    p = ReliefParams.from_dict({"peaks_mm": 7.0})
+    assert p.edge_round_mm == 0.0 and p.base_chamfer_mm == 0.0
+    assert p.subdivision == 0
+
+
+def test_panel_edge_and_subdivision_controls(app, tmp_path):
+    panel = _make_panel(app, tmp_path)
+    panel.rows["edge_round_mm"].slider.setValue(30)
+    panel.rows["base_chamfer_mm"].slider.setValue(6)
+    panel.rows["subdivision"].slider.setValue(2)
+    p = panel.params
+    assert p.edge_round_mm == pytest.approx(3.0)
+    assert p.base_chamfer_mm == pytest.approx(0.6)
+    assert p.subdivision == 2 and isinstance(p.subdivision, int)
+    assert panel.report.watertight
+    assert "maglia 2,0 mm" in panel.rows["subdivision"].label.text()
+    # The rim is 4 mm and the minimum 2 mm: at most 2 mm of rounding.
+    assert "massimo" in panel.rows["edge_round_mm"].label.text()
+    s, z = panel.section.s, panel.section.z
+    assert z[0] == pytest.approx(panel.params.rim_mm - 2.0, abs=1e-6)
+    assert panel.section.base_chamfer_mm == pytest.approx(0.6)
+
+
+def test_dragging_the_edge_detail(app, tmp_path):
+    from PySide6.QtCore import QPointF
+
+    panel = _shown_panel(app, tmp_path)
+    panel._set("rim_mm", 9.0)
+    panel.show_step(4)
+    app.processEvents()
+    edge = panel.edge
+    steps = len(panel._history)
+    h = edge.handles()["edge_round_mm"]
+    _, k = edge._frame()
+    _press_drag_release(edge, h, QPointF(h.x() - 3.0 * k, h.y()))
+    assert panel.params.edge_round_mm == pytest.approx(3.0, abs=0.2)
+    h = edge.handles()["base_chamfer_mm"]
+    _, k = edge._frame()
+    _press_drag_release(edge, h, QPointF(h.x() - 0.8 * k, h.y()))
+    assert panel.params.base_chamfer_mm == pytest.approx(0.8, abs=0.2)
+    assert len(panel._history) == steps + 2
+    assert panel.report.watertight
+    # The detail shows the model's own edge: rim minus the radius.
+    from sogno_cane.print3d.relief import edge_height, effective_round
+    p = panel.params.clamped()
+    assert edge._z_at(0.0) == pytest.approx(
+        edge_height(p) - effective_round(p), abs=0.05)
     panel.close()

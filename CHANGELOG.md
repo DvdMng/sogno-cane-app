@@ -1,5 +1,36 @@
 # Changelog
 
+## 0.10.2 — STAMPA 3D: bordo arrotondato, smusso alla base, suddivisione della superficie
+
+- **Nuovo passo BORDO**, fra FORMA e STAMPA, con il bordo della lastra in
+  sezione e in scala reale e due maniglie da trascinare:
+  - **arrotondamento del bordo** (0–15 mm): lo spigolo superiore diventa un
+    raccordo circolare di quel raggio. Il raggio non supera lo spessore al
+    bordo meno lo spessore minimo; quando il bordo è troppo sottile il
+    valore indica il massimo ottenuto. Vicino al contorno la maglia è più
+    fitta, così l'arco resta liscio anche nel file;
+  - **smusso alla base** (0–3 mm, a 45°): compensa lo schiacciamento del
+    primo strato sul piano di stampa.
+  Fra arrotondamento e smusso resta sempre almeno mezzo millimetro di
+  parete diritta. Nello stesso passo: spessore al bordo, raccordo del
+  rilievo verso il bordo, spessore minimo.
+- **Suddivisione** (passo RILIEVO, livelli 0–3), come la Subdivision
+  Surface di Blender: la superficie diventa il limite di Catmull-Clark di
+  una maglia di controllo regolare (1,2, 2 o 3 mm), continua e arrotondata
+  in ogni punto, senza cuciture. Le forme grandi restano e i dettagli più
+  piccoli della maglia si fondono. A differenza della levigatura, che
+  ammorbidisce il segnale e mantiene le altezze massime, agisce sulla
+  superficie finita. Il numero di triangoli non cambia, e anteprima ed
+  esportazione mostrano la stessa superficie.
+- I passi non sono più numerati, così i sei pulsanti stanno su una riga.
+- I parametri salvati con le versioni precedenti si caricano con spigoli
+  vivi e senza suddivisione, cioè il modello di allora.
+- Invariato: ogni modello è un solido chiuso e manifold, senza pieghe, mai
+  più sottile dello spessore minimo; verificato anche su 3000 forme
+  casuali con bordo arrotondato e smusso.
+
+Test: +10, **395 totali**.
+
 ## 0.10.1 — STAMPA 3D: cinque passi, controlli da trascinare, anteprima dal vivo
 
 La scheda STAMPA 3D è stata ridisegnata perché si capisca subito che cosa

@@ -77,8 +77,11 @@ class ReliefParams:
     rim_mm: float = 4.0
     fade_mm: float = 25.0
     min_mm: float = 2.0
+    edge_round_mm: float = 0.0
+    base_chamfer_mm: float = 0.0
     # The mesh.
     resolution_mm: float = 0.8
+    subdivision: int = 0
 
     RANGES = {
         "variant": (1, 9999),
@@ -100,7 +103,10 @@ class ReliefParams:
         "rim_mm": (1.0, 30.0),
         "fade_mm": (0.0, 80.0),
         "min_mm": (0.6, 10.0),
+        "edge_round_mm": (0.0, 15.0),
+        "base_chamfer_mm": (0.0, 3.0),
         "resolution_mm": (0.3, 3.0),
+        "subdivision": (0, 3),
     }
 
     def clamped(self) -> "ReliefParams":
@@ -439,6 +445,50 @@ def soft_floor(z: np.ndarray, floor: float, k: float = 0.8) -> np.ndarray:
     return 0.5 * (z + floor + np.sqrt((z - floor) ** 2 + k * k))
 
 
+WALL_MIN_MM = 0.5
+"""The straight part of the outer wall left between the rounded top edge
+and the chamfer at the base."""
+
+
+def edge_height(params: ReliefParams) -> float:
+    """The height of the top where it meets the outline, before rounding:
+    the rim, never under the minimum thickness."""
+    p = params
+    return float(soft_floor(np.array(p.rim_mm), p.min_mm))
+
+
+def effective_chamfer(params: ReliefParams) -> float:
+    """The chamfer actually made: it leaves a straight wall above it."""
+    room = edge_height(params) - WALL_MIN_MM
+    return float(max(0.0, min(params.base_chamfer_mm, room)))
+
+
+def effective_round(params: ReliefParams) -> float:
+    """The radius of the rounded top edge actually made: the edge keeps
+    the minimum thickness and a short straight wall above the chamfer."""
+    p = params
+    room = edge_height(p) - max(p.min_mm,
+                                effective_chamfer(p) + WALL_MIN_MM)
+    return float(max(0.0, min(p.edge_round_mm, room)))
+
+
+def round_edge(params: ReliefParams, z: np.ndarray,
+               edge_mm: np.ndarray) -> np.ndarray:
+    """The top edge rounded with radius r: within r of the outline the
+    height is pulled towards rim - r along a quarter circle, so where the
+    relief has come down to the rim the edge is an exact fillet. A blend
+    of two heights that both respect the minimum thickness, so the
+    minimum holds."""
+    r = effective_round(params)
+    z = np.asarray(z, dtype=np.float64)
+    if r <= 1e-6:
+        return z
+    d = np.clip(np.asarray(edge_mm, dtype=np.float64), 0.0, r)
+    g = np.sqrt(np.clip(1.0 - (1.0 - d / r) ** 2, 0.0, 1.0))
+    low = edge_height(params) - r
+    return low + (z - low) * g
+
+
 def heights(params: ReliefParams, field: Field, x: np.ndarray, y: np.ndarray,
             edge_mm: np.ndarray) -> np.ndarray:
     """Top surface height at points ``edge_mm`` from the outline."""
@@ -462,7 +512,9 @@ def heights_from(params: ReliefParams, r: np.ndarray,
 
 
 __all__ = [
-    "BANDS", "Field", "ReliefParams", "SIMULATED", "Waves", "bandpass",
+    "BANDS", "Field", "ReliefParams", "SIMULATED", "WALL_MIN_MM", "Waves",
+    "bandpass", "edge_height", "effective_chamfer", "effective_round",
+    "round_edge",
     "FIELD_KEYS", "character_curve", "compute_field", "heights",
     "heights_from", "outline", "pair_waves",
     "perimeter", "radius_ratio", "raster_step", "simulated_waves",

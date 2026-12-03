@@ -29,7 +29,7 @@ from sogno_cane.print3d.relief import (
     ReliefParams,
     Waves,
     compute_field,
-    heights_from,
+    effective_chamfer,
     raster_step,
 )
 from sogno_cane.print3d.solid import (
@@ -38,11 +38,14 @@ from sogno_cane.print3d.solid import (
     PrintReport,
     Topology,
     assemble,
-    build_topology,
+    control_net,
+    edge_band,
     edge_check,
     estimate_triangles,
     fit_on_bed,
     signed_volume,
+    top_heights,
+    topology_for,
 )
 
 DRAFT = "bozza"
@@ -117,13 +120,25 @@ class Builder:
     def topology(self, params: ReliefParams, res: float) -> tuple[tuple,
                                                                   Topology]:
         key = (round(params.width_mm, 4), round(params.length_mm, 4),
-               round(params.squareness, 4), round(res, 4))
+               round(params.squareness, 4), round(res, 4),
+               edge_band(params),
+               round(effective_chamfer(params), 4))
         topo = self._get(self._topos, key)
         if topo is None:
-            topo = build_topology(params.width_mm, params.length_mm,
-                                  params.squareness, res)
+            topo = topology_for(params, res)
             self._put(self._topos, key, topo)
         return key, topo
+
+    def net(self, params: ReliefParams, waves: Waves, quality: str):
+        """The control net of the subdivided surface (cached)."""
+        p = params.clamped()
+        fkey, fld = self.field(p, waves, quality_step(p, quality))
+        nkey = ("net", fkey, p.subdivision)
+        net = self._get(self._reads, nkey)
+        if net is None:
+            net = control_net(p, fld)
+            self._put(self._reads, nkey, net)
+        return net
 
     def build(self, params: ReliefParams, waves: Waves, quality: str = PREVIEW,
               resolution_mm: float | None = None) -> tuple[Mesh, tuple]:
@@ -138,12 +153,20 @@ class Builder:
             step = raster_step(p)
         fkey, fld = self.field(p, waves, step)
         tkey, topo = self.topology(p, res)
-        rkey = (fkey, tkey)
-        r = self._get(self._reads, rkey)
-        if r is None:
-            r = fld.sample(topo.x, topo.y)
-            self._put(self._reads, rkey, r)
-        z = heights_from(p, r, topo.edge_mm)
+        if p.subdivision > 0:
+            nkey = ("net", fkey, p.subdivision)
+            net = self._get(self._reads, nkey)
+            if net is None:
+                net = control_net(p, fld)
+                self._put(self._reads, nkey, net)
+            z = top_heights(p, topo, fld, net=net)
+        else:
+            rkey = (fkey, tkey)
+            r = self._get(self._reads, rkey)
+            if r is None:
+                r = fld.sample(topo.x, topo.y)
+                self._put(self._reads, rkey, r)
+            z = top_heights(p, topo, fld, r=r)
         mesh = assemble(topo, z)
         mesh.info["quality"] = quality if resolution_mm is None else "export"
         mesh.info["topology"] = tkey
@@ -162,7 +185,7 @@ class Builder:
         v = mesh.vertices
         open_edges, bad = edge_check(f)
         top = f[:mesh.top_faces]
-        base = f[mesh.top_faces + 2 * (len(f) - mesh.top_faces) // 3:]
+        base = f[mesh.top_faces + mesh.info["wall_faces"]:]
 
         def plan_area(faces):
             p0, p1, p2 = v[faces[:, 0]], v[faces[:, 1]], v[faces[:, 2]]

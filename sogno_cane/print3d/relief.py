@@ -376,10 +376,20 @@ def raster_step(params: ReliefParams) -> float:
     return max(step, longest / 900.0)
 
 
-def compute_field(params: ReliefParams, waves: Waves) -> Field:
+FIELD_KEYS = ("source", "variant", "start_s", "band", "field_s",
+              "direction_deg", "cross_deg", "fan_deg", "balance", "warp_mm",
+              "smooth_mm", "width_mm", "length_mm", "squareness")
+"""The parameters the field depends on; the others act on the heights."""
+
+
+def compute_field(params: ReliefParams, waves: Waves,
+                  step: float | None = None) -> Field:
+    """The relief in [-1, 1] before the character curve (applied with the
+    heights, so changing it costs nothing). ``step`` overrides the raster
+    spacing (a coarse draft while a control is moving)."""
     p = params.clamped()
     a, b = p.width_mm / 2.0, p.length_mm / 2.0
-    step = raster_step(p)
+    step = raster_step(p) if step is None else float(step)
     margin = 2.0 * step
     xs = np.arange(-a - margin, a + margin + step, step)
     ys = np.arange(-b - margin, b + margin + step, step)
@@ -419,8 +429,7 @@ def compute_field(params: ReliefParams, waves: Waves) -> Field:
     scale = float(np.percentile(vals, 99.5)) if vals.size else 1.0
     r = np.tanh(r / max(scale, 1e-12))
     top = float(np.abs(r[inside]).max()) if inside.any() else 1.0
-    r = r / max(top, 1e-12)
-    r = character_curve(np.clip(r, -1.0, 1.0), p.character)
+    r = np.clip(r / max(top, 1e-12), -1.0, 1.0)
     return Field(r=r, x0=float(xs[0]), y0=float(ys[0]), step=step)
 
 
@@ -433,8 +442,15 @@ def soft_floor(z: np.ndarray, floor: float, k: float = 0.8) -> np.ndarray:
 def heights(params: ReliefParams, field: Field, x: np.ndarray, y: np.ndarray,
             edge_mm: np.ndarray) -> np.ndarray:
     """Top surface height at points ``edge_mm`` from the outline."""
+    return heights_from(params, field.sample(x, y), edge_mm)
+
+
+def heights_from(params: ReliefParams, r: np.ndarray,
+                 edge_mm: np.ndarray) -> np.ndarray:
+    """Heights from the field already read at the points: the cheap last
+    stage (character, crests and valleys, rim, fade, floor)."""
     p = params.clamped()
-    r = field.sample(x, y)
+    r = character_curve(r, p.character)
     rel = np.where(r >= 0.0, p.peaks_mm * r, p.valleys_mm * r)
     if p.fade_mm > 1e-6:
         u = np.clip(np.asarray(edge_mm) / p.fade_mm, 0.0, 1.0)
@@ -447,7 +463,8 @@ def heights(params: ReliefParams, field: Field, x: np.ndarray, y: np.ndarray,
 
 __all__ = [
     "BANDS", "Field", "ReliefParams", "SIMULATED", "Waves", "bandpass",
-    "character_curve", "compute_field", "heights", "outline", "pair_waves",
+    "FIELD_KEYS", "character_curve", "compute_field", "heights",
+    "heights_from", "outline", "pair_waves",
     "perimeter", "radius_ratio", "raster_step", "simulated_waves",
     "soft_floor", "split_waves",
 ]

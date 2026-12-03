@@ -400,7 +400,7 @@ def test_panel_empty_archive_says_how_to_fill_it(app, tmp_path):
 
 def test_panel_export_and_reload_parameters(app, tmp_path):
     panel = _make_panel(app, tmp_path)
-    panel.rows["cross_deg"].slider.setValue(33)
+    panel.dial.changed.emit("cross_deg", 33.0)        # the dial, dragged
     panel._set_format("3mf")
     out = str(tmp_path / "piatto")
     panel.export_to(out)
@@ -473,3 +473,220 @@ def test_archive_button_opens_the_recording_in_the_tab(app, tmp_path,
     assert win._tabs.currentWidget() is win._print_panel
     assert win._print_panel.params.source == f"rec:{ids[('da sola', 'CANE')]}"
     win.close()
+
+
+# ---------------------------------------------------------------------- #
+# Live preview: staged builds, dragged controls, history                 #
+# ---------------------------------------------------------------------- #
+def test_staged_builder_matches_the_full_build(waves):
+    from sogno_cane.print3d.builder import Builder
+
+    b = Builder()
+    p = ReliefParams(resolution_mm=2.0, peaks_mm=9.0, squareness=5.0)
+    mesh, key = b.build(p, waves, resolution_mm=2.0)
+    full = build_mesh(p, waves, resolution_mm=2.0)
+    assert np.allclose(mesh.vertices, full.vertices)
+    assert np.array_equal(mesh.faces, full.faces)
+    fast, slow = b.report(mesh, key, (220.0, 220.0)), report(full,
+                                                           (220.0, 220.0))
+    for name in ("open_edges", "bad_edges", "degenerate", "folded",
+                 "flipped", "triangles", "bed_fit", "watertight"):
+        assert getattr(fast, name) == getattr(slow, name), name
+    assert fast.volume_cm3 == pytest.approx(slow.volume_cm3)
+    assert fast.thinnest_mm == pytest.approx(slow.thinnest_mm)
+
+
+def test_staged_builder_redoes_only_what_changed(waves):
+    from sogno_cane.print3d.builder import DRAFT, Builder
+
+    b = Builder()
+    p = ReliefParams()
+    b.build(p, waves, DRAFT)
+    fields, topos = dict(b._fields), dict(b._topos)
+    for value in (3.0, 8.0, 12.0):                  # heights only
+        p.peaks_mm = value
+        mesh, key = b.build(p, waves, DRAFT)
+        assert b.report(mesh, key, None).watertight
+    assert dict(b._fields) == fields and dict(b._topos) == topos
+    p.cross_deg = 30.0                              # a new field, same mesh
+    b.build(p, waves, DRAFT)
+    assert len(b._fields) == 2 and dict(b._topos) == topos
+
+
+def _press_drag_release(widget, start, end, steps=6):
+    from PySide6.QtCore import QEvent, QPointF
+    from PySide6.QtGui import QMouseEvent
+    from PySide6.QtWidgets import QApplication
+
+    def send(kind, pos, buttons):
+        ev = QMouseEvent(kind, QPointF(pos), widget.mapToGlobal(
+            QPointF(pos).toPoint()).toPointF(), Qt.MouseButton.LeftButton,
+            buttons, Qt.KeyboardModifier.NoModifier)
+        QApplication.sendEvent(widget, ev)
+
+    from PySide6.QtCore import Qt
+    send(QEvent.Type.MouseButtonPress, start, Qt.MouseButton.LeftButton)
+    for k in range(1, steps + 1):
+        t = k / steps
+        pos = QPointF(start.x() + (end.x() - start.x()) * t,
+                      start.y() + (end.y() - start.y()) * t)
+        send(QEvent.Type.MouseMove, pos, Qt.MouseButton.LeftButton)
+    send(QEvent.Type.MouseButtonRelease, end, Qt.MouseButton.NoButton)
+
+
+def _shown_panel(app, tmp_path):
+    panel = _make_panel(app, tmp_path)
+    panel.show()
+    app.processEvents()
+    return panel
+
+
+def test_dragging_the_dial_turns_the_waves(app, tmp_path):
+    from PySide6.QtCore import QPointF
+
+    panel = _shown_panel(app, tmp_path)
+    panel.show_step(1)
+    app.processEvents()
+    steps = len(panel._history)
+    before = panel.mesh.vertices.copy()
+    dial = panel.dial
+    c, r = dial._geometry()
+    start = dial.handles()["a"]
+    target = dial._point(dial.family_angles()[1] + 30.0, r)   # 30° apart
+    _press_drag_release(dial, start, target)
+    assert panel.params.cross_deg == pytest.approx(30.0, abs=1.5)
+    assert panel.report.watertight
+    assert not np.allclose(panel.mesh.vertices, before)
+    assert len(panel._history) == steps + 1         # one gesture, one step
+    # Dragging away from the handles turns both families together.
+    cross = panel.params.cross_deg
+    direction = panel.params.direction_deg
+    _press_drag_release(dial, QPointF(c.x() + r * 0.7, c.y()),
+                        QPointF(c.x(), c.y() - r * 0.7))
+    assert panel.params.cross_deg == pytest.approx(cross)
+    assert abs(panel.params.direction_deg - direction) > 45
+    panel.close()
+
+
+def test_dragging_the_section_raises_the_crests(app, tmp_path):
+    from PySide6.QtCore import QPointF
+
+    panel = _shown_panel(app, tmp_path)
+    panel.show_step(2)
+    app.processEvents()
+    sec = panel.section
+    top_before = panel.mesh.vertices[:, 2].max()
+    h = sec.handles()["peaks"]
+    _press_drag_release(sec, h, QPointF(h.x(), h.y() - 30))
+    assert panel.params.peaks_mm > 8.0
+    assert panel.mesh.vertices[:, 2].max() > top_before + 1.0
+    assert panel.report.watertight
+    # The minimum thickness handle cannot go under the bed.
+    h = sec.handles()["min_mm"]
+    _press_drag_release(sec, h, QPointF(h.x(), sec.height() + 50))
+    assert panel.params.min_mm >= ReliefParams.RANGES["min_mm"][0]
+    assert panel.report.watertight
+    assert panel.report.thinnest_mm >= panel.params.min_mm - 1e-6
+    panel.close()
+
+
+def test_dragging_the_plan_and_the_signal_window(app, tmp_path):
+    from PySide6.QtCore import QPointF
+
+    panel = _shown_panel(app, tmp_path)
+    panel.show_step(3)
+    app.processEvents()
+    plan = panel.plan
+    h = plan.handles()["width_mm"]
+    _press_drag_release(plan, h, QPointF(h.x() - 25, h.y()))
+    assert panel.params.width_mm < 170.0
+    assert panel.report.size_mm[0] == pytest.approx(panel.params.width_mm,
+                                                    abs=0.5)
+    panel.show_step(0)
+    app.processEvents()
+    tl = panel.timeline
+    win = tl._window()
+    start = panel.params.start_s
+    _press_drag_release(tl, QPointF(win.center().x() - 4, win.center().y()),
+                        QPointF(win.center().x() + 120, win.center().y()))
+    assert panel.params.start_s > start + 5
+    assert panel.report.watertight
+    panel.close()
+
+
+def test_the_preview_follows_a_control_before_the_refined_model(app,
+                                                                tmp_path):
+    panel = _shown_panel(app, tmp_path)
+    panel.synchronous = False                       # as in the app
+    refined = panel.mesh
+    panel._set("peaks_mm", 14.0)
+    panel._draft_timer.timeout.emit()               # the 0 ms timer
+    assert panel.view.badge == "bozza"
+    assert panel.mesh is refined                    # not refined yet
+    model = getattr(panel.view, "_model", None)
+    if model is not None:
+        assert model[2] > refined.vertices[:, 2].max() + 3
+    panel.regenerate()                              # the refine, in a thread
+    import time
+    deadline = time.time() + 20
+    while panel.mesh is refined and time.time() < deadline:
+        app.processEvents()
+        time.sleep(0.02)
+    assert panel.mesh is not refined and panel.view.badge == ""
+    assert panel.report.watertight
+    panel.close()
+
+
+def test_history_presets_and_reset(app, tmp_path):
+    panel = _make_panel(app, tmp_path)
+    assert panel.current_preset() == "riferimento"
+    panel.apply_preset("dune")
+    assert panel.current_preset() == "dune"
+    assert panel.params.band == "delta"
+    assert panel.report.watertight
+    panel._set("width_mm", 150.0)
+    panel.undo()
+    assert panel.params.width_mm == pytest.approx(180.0)
+    assert panel.current_preset() == "dune"
+    panel.undo()
+    assert panel.current_preset() == "riferimento"
+    panel.redo()
+    panel.redo()
+    assert panel.params.width_mm == pytest.approx(150.0)
+    panel.reset_params()
+    assert panel.params.width_mm == pytest.approx(180.0)
+    panel.undo()
+    assert panel.params.width_mm == pytest.approx(150.0)
+    # Starting points keep the source and the shape.
+    panel._choose_mode("sim")
+    panel._set_source("sim:cane")
+    panel.apply_preset("tessuto")
+    assert panel.params.source == "sim:cane"
+    assert panel.params.width_mm == pytest.approx(150.0)
+
+
+def test_every_preset_is_printable_and_has_a_picture(app, tmp_path):
+    from sogno_cane.ui.print_panel import PRESETS
+
+    panel = _make_panel(app, tmp_path)
+    for key, _c, _t, _o in PRESETS:
+        panel.apply_preset(key)
+        assert panel.report.watertight, key
+        assert panel.presets.tiles[key].image is not None, key
+
+
+def test_the_help_explains_the_control_under_the_pointer(app, tmp_path):
+    from PySide6.QtCore import QEvent, QPointF
+    from PySide6.QtGui import QEnterEvent
+    from PySide6.QtWidgets import QApplication
+
+    panel = _shown_panel(app, tmp_path)
+    panel.show_step(2)
+    field = panel.rows["valleys_mm"].field
+    QApplication.sendEvent(field, QEnterEvent(QPointF(5, 5), QPointF(5, 5),
+                                              QPointF(5, 5)))
+    assert "VALLI" in panel.help.title.text()
+    assert "spessore minimo" in panel.help.text.text()
+    QApplication.sendEvent(field, QEvent(QEvent.Type.Leave))
+    assert "RILIEVO" in panel.help.title.text()
+    panel.close()

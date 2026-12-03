@@ -15,11 +15,13 @@ from PySide6.QtWidgets import QLayout, QLayoutItem, QWidget
 class WrapRow(QLayout):
     """Items left to right at their natural size, wrapping onto a new line
     when the row is too short. The last item, usually a group of controls
-    kept together, sits at the right end of whichever line it lands on."""
+    kept together, sits at the right end of whichever line it lands on
+    (unless ``pin_last`` is False)."""
 
     def __init__(self, parent: QWidget | None = None, spacing: int = 10,
-                 line_spacing: int = 6) -> None:
+                 line_spacing: int = 6, pin_last: bool = True) -> None:
         super().__init__(parent)
+        self._pin_last = pin_last
         self._items: list[QLayoutItem] = []
         self._gap = spacing
         self._line_gap = line_spacing
@@ -103,7 +105,7 @@ class WrapRow(QLayout):
                 x = area.x()
                 for item in row:
                     size = item.sizeHint()
-                    if item is items[-1]:
+                    if self._pin_last and item is items[-1]:
                         x = max(x, area.x() + area.width() - size.width())
                     top = y + (height - size.height()) // 2
                     item.setGeometry(QRect(QPoint(x, top), size))

@@ -1,5 +1,42 @@
 # Changelog
 
+## 0.10.1 — STAMPA 3D: cinque passi, controlli da trascinare, anteprima dal vivo
+
+La scheda STAMPA 3D è stata ridisegnata perché si capisca subito che cosa
+fa ogni regolazione e il modello segua la mano.
+
+- **Cinque passi**, uno per pagina: 1 ORIGINE, 2 ONDE, 3 RILIEVO, 4 FORMA,
+  5 STAMPA. Sotto i passi un riquadro di guida spiega il passo corrente e,
+  quando il puntatore è su un controllo, che cosa fa quel controllo.
+- **Controlli da trascinare**, accanto ai cursori:
+  - ORIGINE: la striscia del segnale intero con la finestra che disegna il
+    modello; si trascina per spostarla, il bordo destro la allarga. Sotto,
+    le onde della finestra filtrate nella banda scelta;
+  - ONDE: un quadrante con le due famiglie di onde (uomo e cane, o
+    elettrodi frontali e posteriori) sopra la sagoma della lastra; una
+    maniglia cambia l'angolo fra le famiglie, un trascinamento libero le
+    ruota insieme. Una riga dice quante creste attraversano la lastra e
+    ogni quanti millimetri;
+  - RILIEVO: la sezione del modello lungo la lunghezza, con una maniglia
+    per cime, quota media, valli, spessore minimo, bordo e raccordo;
+  - FORMA: la pianta sul piano della stampante, con maniglie per
+    larghezza, lunghezza e contorno, e formati pronti (ellisse, ovale,
+    cerchio, quadrato, A4).
+- **Anteprima dal vivo:** mentre un controllo si muove, la vista 3D mostra
+  subito una bozza del modello (25–70 ms per passo) con il valore che sta
+  cambiando in sovrimpressione e le misure del modello; quando la mano si
+  ferma, il modello viene rifinito e verificato. Linee di livello
+  facoltative (ISOLINEE).
+- **Punti di partenza** con l'immagine di ciascuno: Riferimento, Trama
+  fitta, Onde lunghe, Creste aguzze, Tessuto, Dune. Cambiano onde e
+  rilievo; sorgente e forma restano.
+- **ANNULLA / RIPETI** (Ctrl+Z / Ctrl+Y): ogni gesto è un passo.
+- Invariato: ogni modello è un solido chiuso e manifold; l'esportazione
+  ricostruisce il modello alla risoluzione scelta e lo scrive solo se
+  supera la verifica completa.
+
+Test: +9, **385 totali**.
+
 ## 0.10.0 — STAMPA 3D: lastre in rilievo dalle onde dell'EEG
 
 Una nuova scheda, **STAMPA 3D**, genera modelli da stampare in 3D sul

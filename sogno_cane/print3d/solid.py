@@ -65,18 +65,29 @@ def _zipper(inner: np.ndarray, fi: np.ndarray, outer: np.ndarray,
     return np.where(is_a[:, None], tri_a, tri_b)
 
 
-def build_mesh(params: ReliefParams, waves: Waves,
-               resolution_mm: float | None = None,
-               field_: Field | None = None) -> Mesh:
-    """The solid for ``params``; ``resolution_mm`` overrides the
-    parameters' (a coarser preview with the same field)."""
-    p = params.clamped()
-    res = float(resolution_mm if resolution_mm is not None
-                else p.resolution_mm)
-    res = min(5.0, max(0.25, res))
-    fld = field_ if field_ is not None else compute_field(p, waves)
-    a, b, n = p.width_mm / 2.0, p.length_mm / 2.0, p.squareness
+@dataclass
+class Topology:
+    """The mesh without heights: what depends only on the plate's size,
+    outline and resolution. The top vertices come first (x, y and their
+    distance from the outline), then the base ring and the base centre."""
 
+    x: np.ndarray
+    y: np.ndarray
+    edge_mm: np.ndarray
+    faces: np.ndarray
+    top_faces: int
+    outline_xy: np.ndarray
+    info: dict
+
+    @property
+    def n_top(self) -> int:
+        return len(self.x)
+
+
+def build_topology(width_mm: float, length_mm: float, squareness: float,
+                   resolution_mm: float) -> Topology:
+    res = min(5.0, max(0.25, float(resolution_mm)))
+    a, b, n = width_mm / 2.0, length_mm / 2.0, squareness
     count = max(24, int(math.ceil(perimeter(a, b, n) / res)))
     rings = max(2, int(math.ceil(max(a, b) / res)))
     edge = outline(a, b, n, count)                   # unit-fraction ring
@@ -108,7 +119,6 @@ def build_mesh(params: ReliefParams, waves: Waves,
     x = np.concatenate(xs)
     y = np.concatenate(ys)
     d = np.concatenate(dist)
-    z = heights(p, fld, x, y, d)
     n_top = len(x)
 
     tris = []
@@ -124,9 +134,6 @@ def build_mesh(params: ReliefParams, waves: Waves,
     rim_top = ring_idx[-1]
     base_ring = np.arange(n_top, n_top + count)
     base_centre = n_top + count
-    vx = np.concatenate([x, edge[:, 0], [0.0]])
-    vy = np.concatenate([y, edge[:, 1], [0.0]])
-    vz = np.concatenate([z, np.zeros(count), [0.0]])
     t_next = np.roll(rim_top, -1)
     b_next = np.roll(base_ring, -1)
     wall = np.concatenate([
@@ -135,10 +142,36 @@ def build_mesh(params: ReliefParams, waves: Waves,
     ])
     base = np.stack([np.full(count, base_centre), b_next, base_ring], axis=1)
     faces = np.concatenate([top, wall, base]).astype(np.int64)
-    verts = np.stack([vx, vy, vz], axis=1)
-    mesh = Mesh(vertices=verts, faces=faces, top_faces=len(top))
-    mesh.info = {"resolution_mm": res, "rings": rings, "outline": count}
+    return Topology(x=x, y=y, edge_mm=d, faces=faces, top_faces=len(top),
+                    outline_xy=edge,
+                    info={"resolution_mm": res, "rings": rings,
+                          "outline": count})
+
+
+def assemble(topo: Topology, z: np.ndarray) -> Mesh:
+    """The solid from a topology and the heights of its top vertices."""
+    count = len(topo.outline_xy)
+    vx = np.concatenate([topo.x, topo.outline_xy[:, 0], [0.0]])
+    vy = np.concatenate([topo.y, topo.outline_xy[:, 1], [0.0]])
+    vz = np.concatenate([z, np.zeros(count), [0.0]])
+    mesh = Mesh(vertices=np.stack([vx, vy, vz], axis=1), faces=topo.faces,
+                top_faces=topo.top_faces)
+    mesh.info = dict(topo.info)
     return mesh
+
+
+def build_mesh(params: ReliefParams, waves: Waves,
+               resolution_mm: float | None = None,
+               field_: Field | None = None) -> Mesh:
+    """The solid for ``params``; ``resolution_mm`` overrides the
+    parameters' (a coarser preview with the same field)."""
+    p = params.clamped()
+    res = float(resolution_mm if resolution_mm is not None
+                else p.resolution_mm)
+    fld = field_ if field_ is not None else compute_field(p, waves)
+    topo = build_topology(p.width_mm, p.length_mm, p.squareness, res)
+    z = heights(p, fld, topo.x, topo.y, topo.edge_mm)
+    return assemble(topo, z)
 
 
 def estimate_triangles(params: ReliefParams,
@@ -263,6 +296,6 @@ def report(mesh: Mesh, bed: tuple[float, float] | None) -> PrintReport:
     )
 
 
-__all__ = ["Mesh", "PLA_DENSITY", "PrintReport", "build_mesh", "edge_check",
+__all__ = ["Topology", "assemble", "build_topology", "Mesh", "PLA_DENSITY", "PrintReport", "build_mesh", "edge_check",
            "estimate_triangles",
            "fit_on_bed", "report", "signed_volume"]

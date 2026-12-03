@@ -1,17 +1,25 @@
 """STAMPA 3D: printable plates whose relief is drawn by EEG waves.
 
-On the left, the model in four steps, top to bottom: where the waves come
-from (simulated EEG, a recording or session of the archive, an EEG file),
-how they cross the plate, how high the relief is, the plate's shape. On
-the right, the model as it will be printed, on the chosen printer's bed,
-the checks (size, volume, thinnest point, closed solid, fits the bed) and
-the export (STL, 3MF, OBJ).
+The model is made in five steps, one page each on the left:
 
-Every change rebuilds the preview a moment later, in the background, at a
-coarser resolution; the export rebuilds the model at the chosen one and
-writes it only if it passes the checks. The parameters are kept at the
-next start and can be saved to a file, or read back from a .json or from
-a .3mf written here.
+1. ORIGINE: where the waves come from (simulated EEG, a recording or a
+   session of the archive, an EEG file) and which stretch of the signal;
+2. ONDE: how the two families of waves cross the plate (a dial);
+3. RILIEVO: how high the crests rise and how deep the valleys go (the
+   model's section, with a handle for every level);
+4. FORMA: the plate's size and outline (a plan on the printer's bed);
+5. STAMPA: printer, resolution, file format, the full check.
+
+On the right: starting points with a picture of each, the model in 3D,
+and a bar with the state of the model and the export, always at hand.
+
+Everything is live: while a control moves, a draft of the model follows
+it (the heights cost about a millisecond, the waves some 25 ms, because
+each stage is kept while its inputs stay the same; see
+``print3d.builder``); when it stops, the model is refined and checked in
+the background. Every gesture is one step of the history (ANNULLA /
+RIPETI, Ctrl+Z / Ctrl+Y). The export rebuilds the model at the chosen
+resolution and writes it only if it passes the complete check.
 """
 from __future__ import annotations
 
@@ -23,15 +31,21 @@ import threading
 import time
 import zipfile
 
-from PySide6.QtCore import QObject, QTimer, QUrl, Qt, Signal
-from PySide6.QtGui import QDesktopServices
+import numpy as np
+from PySide6.QtCore import QTimer, QUrl, Qt, Signal
+from PySide6.QtGui import (
+    QDesktopServices,
+    QGuiApplication,
+    QKeySequence,
+    QShortcut,
+    QTransform,
+)
 from PySide6.QtWidgets import (
     QButtonGroup,
     QComboBox,
     QFileDialog,
     QFormLayout,
     QFrame,
-    QGroupBox,
     QHBoxLayout,
     QLabel,
     QListWidget,
@@ -39,6 +53,7 @@ from PySide6.QtWidgets import (
     QMessageBox,
     QPushButton,
     QScrollArea,
+    QSizePolicy,
     QSpinBox,
     QStackedWidget,
     QVBoxLayout,
@@ -47,21 +62,33 @@ from PySide6.QtWidgets import (
 
 from sogno_cane.io.loaders import SUPPORTED_EXTENSIONS
 from sogno_cane.print3d import sources
+from sogno_cane.print3d.builder import DRAFT, PREVIEW, Builder
 from sogno_cane.print3d.export import FORMATS, write_model
-from sogno_cane.print3d.relief import BANDS, ReliefParams, compute_field
-from sogno_cane.print3d.solid import (
-    build_mesh,
-    estimate_triangles,
-    report,
+from sogno_cane.print3d.relief import (
+    BANDS,
+    ReliefParams,
+    _segment,
+    bandpass,
+    compute_field,
+    heights_from,
 )
-from sogno_cane.ui.model_view import NAVIGATION_HINT, VIEWS, make_model_view
+from sogno_cane.print3d.solid import build_mesh, estimate_triangles, report
+from sogno_cane.ui.model_view import (
+    NAVIGATION_HINT,
+    VIEWS,
+    make_model_view,
+    top_image,
+)
+from sogno_cane.ui.print_widgets import (
+    DirectionDial,
+    HelpBox,
+    PlanView,
+    PresetStrip,
+    SectionProfile,
+    SignalTimeline,
+)
 from sogno_cane.ui.style_controls import SliderRow, number
-from sogno_cane.ui.theme import (
-    ACCENT_CYAN,
-    ACCENT_PINK,
-    NEON_LIME,
-    TEXT_DIM,
-)
+from sogno_cane.ui.theme import ACCENT_PINK, NEON_LIME, TEXT_DIM
 from sogno_cane.ui.wrap_row import WrapRow
 
 # Printers' beds (mm), as the checks and the preview use them.
@@ -85,8 +112,78 @@ FORMAT_NOTES = {
            "sono scritti in testa al file.",
 }
 
-_PREVIEW_TRIANGLES = 70000       # the preview stays around this size
-_DEBOUNCE_MS = 140
+# Starting points: they set the waves and the relief; source, variant,
+# shape and resolution stay as they are.
+PRESETS = (
+    ("riferimento", "Riferimento",
+     "Creste diagonali incrociate e nodi fitti, come il modello di "
+     "partenza.", {}),
+    ("trama", "Trama fitta",
+     "Molti secondi di segnale sulla lastra: una trama minuta e regolare.",
+     dict(band="ampia", field_s=7.0, fan_deg=26.0, warp_mm=6.0,
+          peaks_mm=3.5, valleys_mm=3.5, smooth_mm=0.8, character=0.0)),
+    ("onde", "Onde lunghe",
+     "Poco segnale, onde larghe e piegate, con valli ampie.",
+     dict(band="theta", field_s=1.3, cross_deg=30.0, fan_deg=10.0,
+          warp_mm=16.0, peaks_mm=7.0, valleys_mm=6.0, smooth_mm=2.5,
+          character=-0.3)),
+    ("creste", "Creste aguzze",
+     "Il rilievo si abbassa e restano in evidenza le creste più alte.",
+     dict(band="theta-alfa", field_s=2.5, peaks_mm=10.0, valleys_mm=3.0,
+          character=0.8, smooth_mm=1.0, fan_deg=14.0)),
+    ("tessuto", "Tessuto",
+     "Due famiglie ad angolo retto, rette: un intreccio ordinato.",
+     dict(band="alfa", field_s=4.0, cross_deg=90.0, direction_deg=90.0,
+          fan_deg=0.0, warp_mm=2.0, peaks_mm=4.5, valleys_mm=4.5,
+          character=-0.4, smooth_mm=1.2)),
+    ("dune", "Dune",
+     "Famiglie quasi parallele e molto piegate: dune morbide.",
+     dict(band="delta", field_s=3.0, cross_deg=18.0, fan_deg=8.0,
+          warp_mm=24.0, peaks_mm=8.0, valleys_mm=8.0, mean_mm=15.0,
+          character=-0.6, smooth_mm=3.0)),
+)
+_PRESET_KEYS = ("band", "field_s", "direction_deg", "cross_deg", "fan_deg",
+                "balance", "warp_mm", "mean_mm", "peaks_mm", "valleys_mm",
+                "character", "smooth_mm")
+
+SHAPES = (
+    ("ELLISSE 180 × 300", dict(width_mm=180.0, length_mm=300.0,
+                               squareness=2.0)),
+    ("OVALE 120 × 200", dict(width_mm=120.0, length_mm=200.0,
+                             squareness=2.0)),
+    ("CERCHIO Ø 160", dict(width_mm=160.0, length_mm=160.0, squareness=2.0)),
+    ("QUADRATO 200", dict(width_mm=200.0, length_mm=200.0, squareness=7.0)),
+    ("A4 210 × 297", dict(width_mm=210.0, length_mm=297.0, squareness=9.0)),
+)
+
+STEPS = ("ORIGINE", "ONDE", "RILIEVO", "FORMA", "STAMPA")
+STEP_HELP = (
+    ("Origine delle onde",
+     "Scegli da dove vengono le onde: un EEG simulato, una registrazione "
+     "dell'archivio o un file. Nella striscia del segnale trascina la "
+     "finestra chiara per scegliere il tratto che disegna il modello; il "
+     "bordo destro la allarga o la stringe."),
+    ("Direzione delle onde",
+     "Sul quadrante le due famiglie di onde sono due direzioni, con i loro "
+     "fronti. Trascina una maniglia colorata per cambiare l'angolo fra le "
+     "famiglie; trascina in un punto libero per ruotarle insieme."),
+    ("Altezze del rilievo",
+     "La sezione è il modello tagliato lungo la lunghezza. Le maniglie a "
+     "destra alzano le cime, abbassano le valli, spostano la quota media e "
+     "lo spessore minimo; quella a sinistra regola il bordo, quella in "
+     "basso il raccordo verso il bordo."),
+    ("Forma della lastra",
+     "Scegli un formato o trascina le maniglie della pianta: quelle "
+     "azzurre cambiano larghezza e lunghezza, quella rosa porta il "
+     "contorno dall'ellisse al rettangolo."),
+    ("Stampa",
+     "Scegli la stampante per sapere se il modello entra nel piano, poi la "
+     "risoluzione e il formato del file, ed esporta."),
+)
+
+HEIGHT_KEYS = {"mean_mm", "peaks_mm", "valleys_mm", "character", "rim_mm",
+               "fade_mm", "min_mm"}
+SOURCE_KEYS = {"source", "variant"}
 
 
 def mm(v: float, digits: int = 1) -> str:
@@ -111,66 +208,6 @@ def estimate_bytes(fmt: str, triangles: int) -> int:
     return int((60 * vertices + 50 * triangles) * 0.28)
 
 
-# name, caption, units per unit of value, how the value reads, tip
-_WAVE_ROWS = (
-    ("field_s", "campo", 10, lambda v: number(v, 1) + " s",
-     "Quanti secondi di EEG attraversano il modello nel senso della\n"
-     "lunghezza. Più secondi: onde più fitte e sottili. Meno secondi:\n"
-     "onde larghe e distese."),
-    ("direction_deg", "direzione", 1, lambda v: f"{v:.0f}°",
-     "La direzione media delle onde: 90° lungo la lunghezza della lastra,\n"
-     "0° lungo la larghezza."),
-    ("cross_deg", "incrocio", 1, lambda v: f"{v:.0f}°",
-     "L'angolo fra le due famiglie di onde. A 0° vanno nella stessa\n"
-     "direzione e formano creste parallele; a 90° si incrociano ad\n"
-     "angolo retto."),
-    ("fan_deg", "ventaglio", 1, lambda v: f"{v:.0f}°",
-     "Quanto i canali di una famiglia si aprono a ventaglio attorno alla\n"
-     "sua direzione. Più apertura: creste più spezzate e nodi più fitti."),
-    ("balance", "equilibrio", 100, None,
-     "Il peso delle due famiglie di onde. Al centro pesano uguale; a un\n"
-     "estremo l'altra famiglia scompare."),
-    ("warp_mm", "irregolarità", 10,
-     lambda v: "onde rette" if v <= 0 else mm(v),
-     "Quanto le onde si piegano lungo la lastra. A zero sono rette."),
-)
-_RELIEF_ROWS = (
-    ("mean_mm", "quota media", 10, mm,
-     "L'altezza del rilievo a metà fra cime e valli, misurata dal piano\n"
-     "di appoggio."),
-    ("peaks_mm", "cime", 10, lambda v: "+ " + mm(v),
-     "Quanto salgono le cime più alte sopra la quota media."),
-    ("valleys_mm", "valli", 10, lambda v: "− " + mm(v),
-     "Quanto scendono le valli più profonde sotto la quota media."),
-    ("character", "profilo creste", 100, None,
-     "Verso «piene» le creste diventano larghe e arrotondate; verso\n"
-     "«aguzze» il rilievo si abbassa e restano in evidenza le creste più\n"
-     "alte, strette."),
-    ("smooth_mm", "levigatura", 10,
-     lambda v: "nessuna" if v <= 0 else mm(v),
-     "Ammorbidisce la superficie: i dettagli più piccoli di questa misura\n"
-     "si attenuano."),
-)
-_SHAPE_ROWS = (
-    ("width_mm", "larghezza", 1, lambda v: mm(v, 0),
-     "La misura del modello lungo X."),
-    ("length_mm", "lunghezza", 1, lambda v: mm(v, 0),
-     "La misura del modello lungo Y."),
-    ("squareness", "contorno", 10, None,
-     "Da ellisse (o cerchio, a lati uguali) a rettangolo con gli angoli\n"
-     "arrotondati."),
-    ("rim_mm", "spessore al bordo", 10, mm,
-     "Lo spessore della lastra lungo il contorno."),
-    ("fade_mm", "raccordo al bordo", 1,
-     lambda v: "nessuno" if v <= 0 else mm(v, 0),
-     "La fascia lungo il contorno in cui il rilievo scende allo spessore\n"
-     "del bordo. A zero il rilievo arriva fino al contorno."),
-    ("min_mm", "spessore minimo", 10, mm,
-     "Nessun punto è più sottile di così: le valli più profonde si\n"
-     "appiattiscono dolcemente su questo valore."),
-)
-
-
 def _character_text(v: float) -> str:
     if abs(v) < 0.05:
         return "naturali"
@@ -187,13 +224,77 @@ def _contour_text(v: float) -> str:
     return f"{share * 100:.0f} % verso il rettangolo"
 
 
+# name -> (caption, units per unit, how it reads, help)
+ROWS = {
+    "field_s": ("campo", 10, lambda v: number(v, 1) + " s",
+                "Quanti secondi di EEG attraversano la lastra nel senso "
+                "della lunghezza. Più secondi: onde più fitte e sottili. "
+                "Meno secondi: onde larghe e distese. Si regola anche "
+                "trascinando il bordo destro della finestra nel passo "
+                "ORIGINE."),
+    "fan_deg": ("ventaglio", 1, lambda v: f"{v:.0f}°",
+                "Quanto i canali di una famiglia si aprono a ventaglio "
+                "attorno alla sua direzione. Più apertura: creste più "
+                "spezzate e nodi più fitti. A zero le creste sono "
+                "parallele."),
+    "balance": ("equilibrio", 100, None,
+                "Il peso delle due famiglie di onde. Al centro pesano "
+                "uguale; a un estremo l'altra famiglia scompare e restano "
+                "creste in una sola direzione."),
+    "warp_mm": ("irregolarità", 10,
+                lambda v: "onde rette" if v <= 0 else mm(v),
+                "Quanto le onde si piegano lungo la lastra. A zero sono "
+                "rette; con valori alti diventano curve morbide."),
+    "mean_mm": ("quota media", 10, mm,
+                "L'altezza del rilievo a metà fra cime e valli, misurata "
+                "dal piano di appoggio."),
+    "peaks_mm": ("cime", 10, lambda v: "+ " + mm(v),
+                 "Quanto salgono le cime più alte sopra la quota media."),
+    "valleys_mm": ("valli", 10, lambda v: "− " + mm(v),
+                   "Quanto scendono le valli più profonde sotto la quota "
+                   "media. Non scendono mai sotto lo spessore minimo."),
+    "character": ("profilo creste", 100, _character_text,
+                  "Verso «piene» le creste diventano larghe e arrotondate; "
+                  "verso «aguzze» il rilievo si abbassa e restano in "
+                  "evidenza le creste più alte, strette."),
+    "smooth_mm": ("levigatura", 10,
+                  lambda v: "nessuna" if v <= 0 else mm(v),
+                  "Ammorbidisce la superficie: i dettagli più piccoli di "
+                  "questa misura si attenuano."),
+    "width_mm": ("larghezza", 1, lambda v: mm(v, 0),
+                 "La misura del modello lungo X."),
+    "length_mm": ("lunghezza", 1, lambda v: mm(v, 0),
+                  "La misura del modello lungo Y."),
+    "squareness": ("contorno", 10, _contour_text,
+                   "Da ellisse (o cerchio, a lati uguali) a rettangolo con "
+                   "gli angoli arrotondati."),
+    "rim_mm": ("spessore al bordo", 10, mm,
+               "Lo spessore della lastra lungo il contorno."),
+    "fade_mm": ("raccordo al bordo", 1,
+                lambda v: "nessuno" if v <= 0 else mm(v, 0),
+                "La fascia lungo il contorno in cui il rilievo scende allo "
+                "spessore del bordo. A zero il rilievo arriva fino al "
+                "contorno."),
+    "min_mm": ("spessore minimo", 10, mm,
+               "Nessun punto è più sottile di così: le valli più profonde "
+               "si appiattiscono dolcemente su questo valore."),
+    "resolution_mm": ("risoluzione", 10, mm,
+                      "La distanza fra i punti della superficie nel file "
+                      "esportato. Più fine: più dettaglio e file più "
+                      "pesanti. Per un ugello da 0,4 mm bastano 0,6–1 mm."),
+    "start_s": ("inizio", 10, lambda v: number(v, 1) + " s",
+                "Da quale punto del segnale si prendono le onde."),
+    "direction_deg": ("direzione", 1, lambda v: f"{v:.0f}°", ""),
+    "cross_deg": ("incrocio", 1, lambda v: f"{v:.0f}°", ""),
+}
+
+
 class _Job:
     def __init__(self, serial: int, params: ReliefParams, bed,
-                 resolution: float | None, export: tuple | None) -> None:
+                 export: tuple | None = None) -> None:
         self.serial = serial
         self.params = params
         self.bed = bed
-        self.resolution = resolution
         self.export = export          # (path, fmt) or None
         self.mesh = None
         self.report = None
@@ -202,6 +303,11 @@ class _Job:
         self.seconds = 0.0
         self.source_label = ""
         self.source_seconds = 0.0
+        self.section = None
+        self.plan = None
+        self.envelopes = None
+        self.traces = None
+        self.thumbs = None
 
 
 class PrintPanel(QWidget):
@@ -225,6 +331,9 @@ class PrintPanel(QWidget):
         self._busy_export = False
         self._waves_cache: dict = {}
         self._waves_lock = threading.Lock()
+        self._env_cache: dict = {}
+        self._live = Builder()
+        self._bg = Builder()
         self._choices: list[sources.ArchiveChoice] = []
         self._file_path = ""
         self._mesh = None
@@ -237,118 +346,134 @@ class PrintPanel(QWidget):
         self._source_seconds = sources.SIM_SECONDS
         self._source_label = ""
         self._loading = False
+        self._history: list[dict] = []
+        self._hist_at = -1
+        self._thumb_source = None
         self._done.connect(self._on_done)
 
-        self._timer = QTimer(self)
-        self._timer.setSingleShot(True)
-        self._timer.setInterval(_DEBOUNCE_MS)
-        self._timer.timeout.connect(self.regenerate)
+        self._draft_timer = QTimer(self)
+        self._draft_timer.setSingleShot(True)
+        self._draft_timer.setInterval(0)
+        self._draft_timer.timeout.connect(self._draft)
+        self._refine_timer = QTimer(self)
+        self._refine_timer.setSingleShot(True)
+        self._refine_timer.setInterval(260)
+        self._refine_timer.timeout.connect(self.regenerate)
+        self._commit_timer = QTimer(self)
+        self._commit_timer.setSingleShot(True)
+        self._commit_timer.setInterval(600)
+        self._commit_timer.timeout.connect(self._commit)
 
         root = QHBoxLayout(self)
-        root.setContentsMargins(12, 12, 12, 12)
+        root.setContentsMargins(12, 10, 12, 10)
         root.setSpacing(14)
-        root.addWidget(self._build_controls())
-        root.addWidget(self._build_preview(), 1)
+        self.rows: dict[str, SliderRow] = {}
+        root.addWidget(self._build_left())
+        root.addWidget(self._build_right(), 1)
+
+        for keys, slot in ((QKeySequence.StandardKey.Undo, self.undo),
+                           (QKeySequence.StandardKey.Redo, self.redo)):
+            sc = QShortcut(QKeySequence(keys), self)
+            sc.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
+            sc.activated.connect(slot)
 
         self._restore()
         self._sync_all()
         self._fit_pages(self._pages.currentIndex())
+        self._commit()
+        self.show_step(0)
         self.regenerate()
 
     # ------------------------------------------------------------------ #
-    # Left: the parameters                                               #
+    # Left: the steps                                                    #
     # ------------------------------------------------------------------ #
-    def _build_controls(self) -> QWidget:
-        scroll = QScrollArea()
-        scroll.setWidgetResizable(True)
-        scroll.setHorizontalScrollBarPolicy(
-            Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        scroll.setFrameShape(QFrame.Shape.NoFrame)
-        scroll.setMinimumWidth(470)
-        scroll.setMaximumWidth(540)
-        body = QWidget()
-        col = QVBoxLayout(body)
-        col.setContentsMargins(0, 0, 10, 0)
-        col.setSpacing(6)
-
+    def _build_left(self) -> QWidget:
+        left = QWidget()
+        left.setMinimumWidth(440)
+        left.setMaximumWidth(500)
+        v = QVBoxLayout(left)
+        v.setContentsMargins(0, 0, 0, 0)
+        v.setSpacing(8)
         title = QLabel("STAMPA 3D")
         title.setObjectName("SubHeader")
-        col.addWidget(title)
-        intro = QLabel(
-            "Lastre in rilievo disegnate dalle onde dell'EEG, pronte per la "
-            "stampa: base piana, nessun supporto, solido chiuso. Ogni canale "
-            "attraversa la lastra come un'onda; due famiglie di onde, con "
-            "direzioni diverse, si incrociano e formano il rilievo.")
-        intro.setWordWrap(True)
-        intro.setStyleSheet(f"color: {TEXT_DIM};")
-        col.addWidget(intro)
+        v.addWidget(title)
 
-        col.addWidget(self._build_source())
-        self.rows: dict[str, SliderRow] = {}
-        waves = self._group("2 · ONDE")
-        band = QComboBox()
-        for key, (caption, _lo, _hi) in BANDS.items():
-            band.addItem(caption, key)
-        band.setToolTip(
-            "La banda di frequenze dell'EEG che disegna le onde. Le bande\n"
-            "lente danno onde larghe, le veloci onde fitte.")
-        band.currentIndexChanged.connect(
-            lambda _i: self._set("band", band.currentData()))
-        self._band = band
-        waves.layout().addRow("banda", band)
-        self._add_rows(waves.layout(), _WAVE_ROWS)
-        col.addWidget(waves)
-        relief = self._group("3 · RILIEVO")
-        self._add_rows(relief.layout(), _RELIEF_ROWS)
-        col.addWidget(relief)
-        shape = self._group("4 · FORMA")
-        self._add_rows(shape.layout(), _SHAPE_ROWS)
-        col.addWidget(shape)
+        nav_box = QWidget()
+        nav = QHBoxLayout(nav_box)
+        nav.setContentsMargins(0, 0, 0, 0)
+        nav.setSpacing(4)
+        self._step_group = QButtonGroup(self)
+        self._step_buttons: list[QPushButton] = []
+        for i, name in enumerate(STEPS):
+            b = QPushButton(f"{i + 1} {name}")
+            b.setObjectName("ModeButton")
+            b.setCheckable(True)
+            b.clicked.connect(lambda _c=False, k=i: self.show_step(k))
+            self._step_group.addButton(b)
+            self._step_buttons.append(b)
+            nav.addWidget(b)
+        nav.addStretch(1)
+        v.addWidget(nav_box)
 
-        tools_box = QWidget()
-        tools = WrapRow(tools_box)
-        reset = QPushButton("VALORI INIZIALI")
-        reset.setToolTip("Onde, rilievo e forma come all'inizio; la sorgente "
-                         "resta quella scelta.")
-        reset.clicked.connect(self.reset_params)
-        load = QPushButton("CARICA PARAMETRI…")
-        load.setToolTip("Riprende i parametri da un file .json salvato qui o "
-                        "da un modello .3mf esportato da SOGNO_CANE.")
-        load.clicked.connect(self._ask_load_params)
-        save = QPushButton("SALVA PARAMETRI…")
-        save.setToolTip("Salva tutti i parametri in un file .json, per "
-                        "ritrovare o rifare questo modello.")
-        save.clicked.connect(self._ask_save_params)
-        for b in (reset, load, save):
-            tools.addWidget(b)
-        col.addWidget(tools_box)
-        col.addStretch(1)
-        scroll.setWidget(body)
-        return scroll
+        self.help = HelpBox()
+        self._steps = QStackedWidget()
+        for build in (self._page_source, self._page_waves,
+                      self._page_relief, self._page_shape,
+                      self._page_print):
+            scroll = QScrollArea()
+            scroll.setWidgetResizable(True)
+            scroll.setFrameShape(QFrame.Shape.NoFrame)
+            scroll.setHorizontalScrollBarPolicy(
+                Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+            page = QWidget()
+            build(page)
+            scroll.setWidget(page)
+            self._steps.addWidget(scroll)
+        v.addWidget(self._steps, 1)
+        v.addWidget(self.help)
+        return left
 
-    def _group(self, title: str) -> QGroupBox:
-        box = QGroupBox(title)
-        form = QFormLayout(box)
+    def show_step(self, index: int) -> None:
+        index = max(0, min(len(STEPS) - 1, index))
+        self._steps.setCurrentIndex(index)
+        self._step_buttons[index].setChecked(True)
+        self.help.set_default(*STEP_HELP[index])
+
+    def _page_layout(self, page: QWidget) -> QVBoxLayout:
+        v = QVBoxLayout(page)
+        v.setContentsMargins(0, 4, 8, 4)
+        v.setSpacing(8)
+        return v
+
+    def _form(self) -> QFormLayout:
+        form = QFormLayout()
         form.setLabelAlignment(Qt.AlignmentFlag.AlignLeft)
         form.setHorizontalSpacing(12)
         form.setVerticalSpacing(6)
-        return box
+        return form
 
-    def _add_rows(self, form: QFormLayout, specs) -> None:
-        texts = {"balance": self._balance_text,
-                 "character": _character_text,
-                 "squareness": _contour_text}
-        for name, caption, units, show, tip in specs:
-            lo, hi = ReliefParams.RANGES[name]
-            row = SliderRow(lo, hi, units, show or texts[name], tip, self)
-            row.moved.connect(lambda v, n=name: self._set(n, v))
-            form.addRow(caption, row.field)
-            self.rows[name] = row
+    def _row(self, form: QFormLayout, name: str) -> SliderRow:
+        caption, units, show, tip = ROWS[name]
+        lo, hi = ReliefParams.RANGES[name]
+        texts = {"balance": self._balance_text}
+        row = SliderRow(lo, hi, units, show or texts[name], "", self)
+        row.moved.connect(lambda v, n=name: self._set(n, v))
+        form.addRow(caption, row.field)
+        self.rows[name] = row
+        label = form.labelForField(row.field)
+        self.help.watch(row.field, caption, tip)
+        if label is not None:
+            self.help.watch(label, caption, tip)
+        return row
 
-    def _build_source(self) -> QWidget:
-        box = self._group("1 · SORGENTE DELLE ONDE")
-        form: QFormLayout = box.layout()
+    def _dim(self, text: str) -> QLabel:
+        label = QLabel(text)
+        label.setWordWrap(True)
+        label.setStyleSheet(f"color: {TEXT_DIM};")
+        return label
 
+    def _page_source(self, page: QWidget) -> None:
+        v = self._page_layout(page)
         modes = QWidget()
         row = QHBoxLayout(modes)
         row.setContentsMargins(0, 0, 0, 0)
@@ -358,52 +483,58 @@ class PrintPanel(QWidget):
         for key, text, tip in (
                 ("sim", "EEG SIMULATO",
                  "Onde di un EEG simulato: ogni variante è diversa e si "
-                 "ritrova sempre uguale."),
+                 "ritrova sempre uguale con lo stesso numero."),
                 ("archive", "ARCHIVIO",
-                 "Le registrazioni fatte con SOGNO_CANE (scheda ARCHIVIO)."),
+                 "Le registrazioni fatte con SOGNO_CANE (scheda ARCHIVIO). "
+                 "Le sessioni uomo + cane incrociano le onde dei due."),
                 ("file", "FILE",
-                 "Un file EEG esterno: EDF/BDF, CSV/TXT, NPZ/NPY, file del\n"
-                 "Recorder g.tec. Viene letto dove si trova.")):
+                 "Un file EEG esterno: EDF/BDF, CSV/TXT, NPZ/NPY, file del "
+                 "Recorder g.tec. Viene letto dove si trova, senza copiarlo "
+                 "nell'archivio.")):
             b = QPushButton(text)
             b.setObjectName("ModeButton")
             b.setCheckable(True)
-            b.setToolTip(tip)
             self._mode_group.addButton(b)
             self._mode_buttons[key] = b
             row.addWidget(b)
             b.clicked.connect(lambda _c=False, k=key: self._choose_mode(k))
+            self.help.watch(b, text.lower(), tip)
         row.addStretch(1)
-        form.addRow(modes)
+        v.addWidget(modes)
 
         self._pages = QStackedWidget()
         # Simulated.
         sim = QWidget()
-        sf = QFormLayout(sim)
+        sf = self._form()
+        sim.setLayout(sf)
         sf.setContentsMargins(0, 0, 0, 0)
         self._sim_combo = QComboBox()
         for key, caption, _tip in sources.SIM_CHOICES:
             self._sim_combo.addItem(caption, key)
-        for i, (_k, _c, tip) in enumerate(sources.SIM_CHOICES):
-            self._sim_combo.setItemData(i, tip, Qt.ItemDataRole.ToolTipRole)
         self._sim_combo.currentIndexChanged.connect(
             lambda _i: self._set_source(self._sim_combo.currentData()))
         sf.addRow("onde di", self._sim_combo)
+        self.help.watch(self._sim_combo, "onde di",
+                        "Uomo e cane: le onde dell'uomo incrociano quelle "
+                        "del cane. Solo uomo o solo cane: gli elettrodi "
+                        "frontali incrociano quelli posteriori.")
         vr = QWidget()
         vrow = QHBoxLayout(vr)
         vrow.setContentsMargins(0, 0, 0, 0)
         self._variant = QSpinBox()
         self._variant.setRange(*ReliefParams.RANGES["variant"])
-        self._variant.setToolTip("Il numero della variante: lo stesso numero "
-                                 "dà sempre lo stesso EEG.")
         self._variant.valueChanged.connect(
-            lambda v: self._set("variant", int(v)))
+            lambda val: self._set("variant", int(val)))
         new = QPushButton("NUOVA VARIANTE")
-        new.setToolTip("Un altro EEG simulato, scelto a caso.")
         new.clicked.connect(self.new_variant)
         vrow.addWidget(self._variant)
         vrow.addWidget(new)
         vrow.addStretch(1)
         sf.addRow("variante", vr)
+        self.help.watch(vr, "variante",
+                        "Il numero dell'EEG simulato: lo stesso numero dà "
+                        "sempre lo stesso modello. NUOVA VARIANTE ne sceglie "
+                        "uno a caso.")
         self._pages.addWidget(sim)
 
         # Archive.
@@ -412,29 +543,28 @@ class PrintPanel(QWidget):
         av.setContentsMargins(0, 0, 0, 0)
         av.setSpacing(4)
         self._list = QListWidget()
-        self._list.setMinimumHeight(150)
+        self._list.setMinimumHeight(120)
+        self._list.setMaximumHeight(190)
         self._list.setWordWrap(True)
         self._list.itemSelectionChanged.connect(self._on_archive_pick)
         av.addWidget(self._list)
-        self._empty = QLabel(
+        self._empty = self._dim(
             "L'archivio non contiene registrazioni. Si registra dalla scheda "
             "STUDIO (● REGISTRA o ● REGISTRA UOMO+CANE); un file EEG esterno "
             "si apre con FILE.")
-        self._empty.setWordWrap(True)
-        self._empty.setStyleSheet(f"color: {TEXT_DIM};")
         av.addWidget(self._empty)
         arow = QHBoxLayout()
-        note = QLabel("Le sessioni uomo + cane incrociano le onde dei due; "
-                      "una registrazione singola incrocia i suoi elettrodi "
-                      "frontali con i posteriori.")
-        note.setWordWrap(True)
-        note.setStyleSheet(f"color: {TEXT_DIM};")
+        arow.addWidget(self._dim("Sessione uomo + cane: onde dell'uomo "
+                                 "contro quelle del cane. Registrazione "
+                                 "singola: elettrodi frontali contro "
+                                 "posteriori."), 1)
         refresh = QPushButton("AGGIORNA")
-        refresh.setToolTip("Rilegge l'archivio.")
         refresh.clicked.connect(self.refresh_archive)
-        arow.addWidget(note, 1)
         arow.addWidget(refresh, 0, Qt.AlignmentFlag.AlignTop)
         av.addLayout(arow)
+        self.help.watch(self._list, "archivio",
+                        "Scegli una registrazione o una sessione: il "
+                        "modello si ridisegna con le sue onde.")
         self._pages.addWidget(arch)
 
         # File.
@@ -452,83 +582,121 @@ class PrintPanel(QWidget):
         fv.addWidget(self._file_label)
         self._pages.addWidget(fil)
         self._pages.currentChanged.connect(self._fit_pages)
-        form.addRow(self._pages)
+        v.addWidget(self._pages)
 
-        lo, hi = ReliefParams.RANGES["start_s"]
-        self._start = SliderRow(lo, hi, 10, self._start_text,
-                                "Da quale punto del segnale si prendono le "
-                                "onde.", self)
-        self._start.moved.connect(lambda v: self._set("start_s", v))
-        form.addRow("inizio", self._start.field)
-        self._source_info = QLabel()
-        self._source_info.setWordWrap(True)
-        self._source_info.setStyleSheet(f"color: {TEXT_DIM};")
-        form.addRow(self._source_info)
-        return box
+        v.addWidget(self._dim("SEGNALE"))
+        self.timeline = SignalTimeline()
+        self.timeline.changed.connect(self._set)
+        self.timeline.finished.connect(self._commit_now)
+        v.addWidget(self.timeline)
+        self.help.watch(self.timeline, "segnale",
+                        "In alto il segnale intero: la finestra chiara è il "
+                        "tratto che disegna il modello. Trascinala per "
+                        "spostarla, trascina il suo bordo destro per "
+                        "allargarla. In basso le onde della finestra: "
+                        "azzurro la prima famiglia, rosa la seconda.")
+        self._source_info = self._dim("")
+        v.addWidget(self._source_info)
+        form = self._form()
+        self._start = self._row(form, "start_s")
+        v.addLayout(form)
+        v.addStretch(1)
 
-    # ------------------------------------------------------------------ #
-    # Right: preview, checks, export                                     #
-    # ------------------------------------------------------------------ #
-    def _build_preview(self) -> QWidget:
-        w = QWidget()
-        v = QVBoxLayout(w)
-        v.setContentsMargins(0, 0, 0, 0)
-        v.setSpacing(8)
+    def _page_waves(self, page: QWidget) -> None:
+        v = self._page_layout(page)
+        self.dial = DirectionDial()
+        self.dial.changed.connect(self._set)
+        self.dial.finished.connect(self._commit_now)
+        v.addWidget(self.dial)
+        self.help.watch(self.dial, "direzioni",
+                        "Le due famiglie di onde, con i loro fronti, sopra "
+                        "la sagoma della lastra. Trascina una maniglia "
+                        "colorata: cambia l'angolo fra le famiglie. "
+                        "Trascina in un punto libero: ruotano insieme.")
+        form = self._form()
+        band = QComboBox()
+        for key, (caption, _lo, _hi) in BANDS.items():
+            band.addItem(caption, key)
+        band.currentIndexChanged.connect(
+            lambda _i: self._set("band", band.currentData()))
+        self._band = band
+        form.addRow("banda", band)
+        self.help.watch(band, "banda",
+                        "La banda di frequenze dell'EEG che disegna le "
+                        "onde. Le bande lente (delta, theta) danno onde "
+                        "larghe, le veloci (beta) onde fitte; la banda "
+                        "ampia le mescola.")
+        for name in ("field_s", "fan_deg", "balance", "warp_mm"):
+            self._row(form, name)
+        v.addLayout(form)
+        self._crests = self._dim("")
+        v.addWidget(self._crests)
+        v.addStretch(1)
 
-        top_box = QWidget()
-        top = WrapRow(top_box)
-        self._view_group = QButtonGroup(self)
-        self._view_buttons: dict[str, QPushButton] = {}
-        for name in VIEWS:
-            b = QPushButton(name.upper())
+    def _page_relief(self, page: QWidget) -> None:
+        v = self._page_layout(page)
+        self.section = SectionProfile()
+        self.section.changed.connect(self._set)
+        self.section.finished.connect(self._commit_now)
+        v.addWidget(self.section)
+        self.help.watch(self.section, "sezione",
+                        "Il modello tagliato lungo la lunghezza, con le "
+                        "altezze ingrandite. Trascina le maniglie: a destra "
+                        "cime, quota media, valli e spessore minimo; a "
+                        "sinistra lo spessore del bordo; in basso la "
+                        "larghezza del raccordo verso il bordo.")
+        form = self._form()
+        for name in ("mean_mm", "peaks_mm", "valleys_mm", "character",
+                     "smooth_mm"):
+            self._row(form, name)
+        v.addLayout(form)
+        v.addStretch(1)
+
+    def _page_shape(self, page: QWidget) -> None:
+        v = self._page_layout(page)
+        box = QWidget()
+        shapes = WrapRow(box, spacing=4, pin_last=False)
+        for caption, values in SHAPES:
+            b = QPushButton(caption)
             b.setObjectName("ModeButton")
-            b.setCheckable(True)
-            b.clicked.connect(lambda _c=False, n=name: self._set_view(n))
-            self._view_group.addButton(b)
-            self._view_buttons[name] = b
-            top.addWidget(b)
-        self._view_buttons["tre quarti"].setChecked(True)
-        self._busy = QLabel("")
-        self._busy.setStyleSheet(f"color: {ACCENT_CYAN};")
-        top.addWidget(self._busy)
-        v.addWidget(top_box)
+            b.clicked.connect(lambda _c=False, vals=values:
+                              self._apply(vals, caption=None))
+            shapes.addWidget(b)
+            self.help.watch(b, "formato",
+                            "Porta la lastra a questo formato; il rilievo "
+                            "resta lo stesso.")
+        v.addWidget(box)
+        self.plan = PlanView()
+        self.plan.changed.connect(self._set)
+        self.plan.finished.connect(self._commit_now)
+        v.addWidget(self.plan)
+        self.help.watch(self.plan, "pianta",
+                        "La lastra vista dall'alto sul piano della "
+                        "stampante (se scelta nel passo STAMPA). Maniglie "
+                        "azzurre: larghezza e lunghezza. Maniglia rosa: "
+                        "dall'ellisse al rettangolo.")
+        form = self._form()
+        for name in ("width_mm", "length_mm", "squareness", "rim_mm",
+                     "fade_mm", "min_mm"):
+            self._row(form, name)
+        v.addLayout(form)
+        v.addStretch(1)
 
-        self.view = make_model_view()
-        v.addWidget(self.view, 1)
-        hint = QLabel(NAVIGATION_HINT)
-        hint.setWordWrap(True)
-        hint.setStyleSheet(f"color: {TEXT_DIM};")
-        v.addWidget(hint)
-
-        checks = QGroupBox("VERIFICA PER LA STAMPA")
-        cv = QVBoxLayout(checks)
-        self._report_label = QLabel()
-        self._report_label.setWordWrap(True)
-        self._report_label.setTextFormat(Qt.TextFormat.RichText)
-        cv.addWidget(self._report_label)
-        v.addWidget(checks)
-
-        export = QGroupBox("ESPORTAZIONE")
-        ef = QFormLayout(export)
-        ef.setHorizontalSpacing(12)
+    def _page_print(self, page: QWidget) -> None:
+        v = self._page_layout(page)
+        form = self._form()
         self._bed = QComboBox()
         for caption, _size in BEDS:
             self._bed.addItem(caption)
-        self._bed.setToolTip("Il piano della stampante: l'anteprima lo "
-                             "disegna e la verifica dice se il modello ci "
-                             "entra.")
         self._bed.currentIndexChanged.connect(self._on_bed)
-        ef.addRow("piano di stampa", self._bed)
-        lo, hi = ReliefParams.RANGES["resolution_mm"]
-        self._res = SliderRow(
-            lo, hi, 10, self._resolution_text,
-            "La distanza fra i punti della superficie nel file esportato.\n"
-            "Più fine: più dettaglio e file più pesanti. Per un ugello da\n"
-            "0,4 mm bastano 0,6–1 mm.", self)
-        self._res.slider.setMinimumWidth(140)
+        form.addRow("stampante", self._bed)
+        self.help.watch(self._bed, "stampante",
+                        "Il piano della stampante: l'anteprima e la pianta "
+                        "lo disegnano e la verifica dice se il modello ci "
+                        "entra, dritto o ruotato.")
+        self._res = self._row(form, "resolution_mm")
+        self._res.moved.disconnect()
         self._res.moved.connect(self._on_resolution)
-        self.rows["resolution_mm"] = self._res
-        ef.addRow("risoluzione", self._res.field)
         fmts = QWidget()
         frow = QHBoxLayout(fmts)
         frow.setContentsMargins(0, 0, 0, 0)
@@ -543,31 +711,120 @@ class PrintPanel(QWidget):
             self._fmt_group.addButton(b)
             self._fmt_buttons[key] = b
             frow.addWidget(b)
+            self.help.watch(b, caption, FORMAT_NOTES[key])
         frow.addStretch(1)
-        ef.addRow("formato", fmts)
-        self._fmt_note = QLabel()
-        self._fmt_note.setWordWrap(True)
-        self._fmt_note.setStyleSheet(f"color: {TEXT_DIM};")
-        ef.addRow(self._fmt_note)
-        act_box = QWidget()
-        act = WrapRow(act_box)
-        self._export_btn = QPushButton("ESPORTA MODELLO…")
-        self._export_btn.setObjectName("PrimaryButton")
-        self._export_btn.clicked.connect(self._ask_export)
-        act.addWidget(self._export_btn)
+        form.addRow("formato", fmts)
+        v.addLayout(form)
+        self._fmt_note = self._dim("")
+        v.addWidget(self._fmt_note)
+        v.addWidget(self._dim("VERIFICA PER LA STAMPA"))
+        self._report_label = QLabel()
+        self._report_label.setWordWrap(True)
+        self._report_label.setTextFormat(Qt.TextFormat.RichText)
+        v.addWidget(self._report_label)
+        v.addWidget(self._dim("PARAMETRI"))
+        box = QWidget()
+        tools = WrapRow(box, spacing=6, pin_last=False)
+        reset = QPushButton("VALORI INIZIALI")
+        reset.clicked.connect(self.reset_params)
+        self.help.watch(reset, "valori iniziali",
+                        "Onde, rilievo e forma come all'inizio; la sorgente "
+                        "resta quella scelta. Si può annullare.")
+        load = QPushButton("CARICA PARAMETRI…")
+        load.clicked.connect(self._ask_load_params)
+        self.help.watch(load, "carica parametri",
+                        "Riprende i parametri da un file .json salvato qui "
+                        "o da un modello .3mf esportato da SOGNO_CANE.")
+        save = QPushButton("SALVA PARAMETRI…")
+        save.clicked.connect(self._ask_save_params)
+        self.help.watch(save, "salva parametri",
+                        "Salva tutti i parametri in un file .json, per "
+                        "ritrovare o rifare questo modello.")
+        for b in (reset, load, save):
+            tools.addWidget(b)
+        v.addWidget(box)
+        v.addStretch(1)
+
+    # ------------------------------------------------------------------ #
+    # Right: starting points, the model, the state, the export           #
+    # ------------------------------------------------------------------ #
+    def _build_right(self) -> QWidget:
+        w = QWidget()
+        v = QVBoxLayout(w)
+        v.setContentsMargins(0, 0, 0, 0)
+        v.setSpacing(8)
+
+        bar_box = QWidget()
+        bar = WrapRow(bar_box, spacing=6)
+        self._undo_btn = QPushButton("↶ ANNULLA")
+        self._undo_btn.setToolTip("Annulla l'ultima modifica (Ctrl+Z).")
+        self._undo_btn.clicked.connect(self.undo)
+        self._redo_btn = QPushButton("↷ RIPETI")
+        self._redo_btn.setToolTip("Ripete la modifica annullata (Ctrl+Y).")
+        self._redo_btn.clicked.connect(self.redo)
+        variant = QPushButton("NUOVA VARIANTE")
+        variant.setToolTip("Un altro EEG simulato, scelto a caso (con le "
+                           "sorgenti simulate), o un altro tratto del "
+                           "segnale (con registrazioni e file).")
+        variant.clicked.connect(self.new_variant)
+        for b in (self._undo_btn, self._redo_btn, variant):
+            bar.addWidget(b)
+        spacer = QLabel("   ")
+        bar.addWidget(spacer)
+        self._view_group = QButtonGroup(self)
+        self._view_buttons: dict[str, QPushButton] = {}
+        for name in VIEWS:
+            b = QPushButton(name.upper())
+            b.setObjectName("ModeButton")
+            b.setCheckable(True)
+            b.clicked.connect(lambda _c=False, n=name: self._set_view(n))
+            self._view_group.addButton(b)
+            self._view_buttons[name] = b
+            bar.addWidget(b)
+        self._view_buttons["tre quarti"].setChecked(True)
+        self._iso_btn = QPushButton("ISOLINEE")
+        self._iso_btn.setObjectName("ModeButton")
+        self._iso_btn.setCheckable(True)
+        self._iso_btn.setToolTip("Linee di livello sulla superficie: "
+                                 "aiutano a leggere le altezze.")
+        self._iso_btn.toggled.connect(lambda on: self.view.set_isolines(on))
+        bar.addWidget(self._iso_btn)
+        v.addWidget(bar_box)
+
+        v.addWidget(self._dim("PUNTI DI PARTENZA — un clic applica onde e "
+                              "rilievo; sorgente e forma restano"))
+        self.presets = PresetStrip([(k, c, t) for k, c, t, _o in PRESETS])
+        self.presets.chosen.connect(self.apply_preset)
+        v.addWidget(self.presets)
+
+        self.view = make_model_view()
+        v.addWidget(self.view, 1)
+        v.addWidget(self._dim(NAVIGATION_HINT))
+
+        bottom = QHBoxLayout()
+        bottom.setSpacing(12)
+        self._status = QLabel()
+        self._status.setWordWrap(True)
+        self._status.setTextFormat(Qt.TextFormat.RichText)
+        self._status.setSizePolicy(QSizePolicy.Policy.Expanding,
+                                   QSizePolicy.Policy.Preferred)
+        bottom.addWidget(self._status, 1)
         self._open_dir = QPushButton("APRI CARTELLA")
         self._open_dir.setToolTip("Apre la cartella dell'ultimo modello "
                                   "esportato.")
         self._open_dir.clicked.connect(self._open_folder)
         self._open_dir.setVisible(False)
-        act.addWidget(self._open_dir)
-        ef.addRow(act_box)
+        bottom.addWidget(self._open_dir, 0, Qt.AlignmentFlag.AlignBottom)
+        self._export_btn = QPushButton("ESPORTA MODELLO…")
+        self._export_btn.setObjectName("PrimaryButton")
+        self._export_btn.clicked.connect(self._ask_export)
+        bottom.addWidget(self._export_btn, 0, Qt.AlignmentFlag.AlignBottom)
+        v.addLayout(bottom)
         self._export_info = QLabel()
         self._export_info.setWordWrap(True)
         self._export_info.setTextInteractionFlags(
             Qt.TextInteractionFlag.TextSelectableByMouse)
-        ef.addRow(self._export_info)
-        v.addWidget(export)
+        v.addWidget(self._export_info)
         return w
 
     # ------------------------------------------------------------------ #
@@ -584,65 +841,180 @@ class PrintPanel(QWidget):
         s = self._params.source
         return s == "sim:uomo+cane" or s.startswith("session:")
 
-    def _balance_text(self, v: float) -> str:
-        a, b = ("uomo", "cane") if self._pair_source() else \
+    def family_names(self) -> tuple[str, str]:
+        return ("uomo", "cane") if self._pair_source() else \
             ("frontali", "posteriori")
+
+    def _balance_text(self, v: float) -> str:
+        a, b = self.family_names()
         if abs(v) < 0.02:
             return f"{a} = {b}"
         wa, wb = min(1.0, 1.0 + v), min(1.0, 1.0 - v)
         return f"{a} {wa * 100:.0f} % · {b} {wb * 100:.0f} %"
 
-    def _start_text(self, v: float) -> str:
-        return number(v, 1) + " s"
-
-    def _resolution_text(self, v: float) -> str:
-        return mm(v)
+    def _caption_value(self, name: str, value) -> str:
+        if name in ROWS:
+            caption, _u, show, _t = ROWS[name]
+            show = show or {"balance": self._balance_text}[name]
+            return f"{caption}  {show(value)}"
+        if name == "band":
+            return "banda  " + BANDS[value][0]
+        return ""
 
     def _set(self, name: str, value) -> None:
+        """A control moved: the value, a draft at once, the refined model
+        when the hand stops, one history step per gesture."""
         if self._loading:
             return
         setattr(self._params, name, value)
         self._params = self._params.clamped()
-        if name in ("width_mm", "length_mm", "squareness"):
-            self._res.show_value(self._params.resolution_mm)
-        self._schedule()
+        text = self._caption_value(name, getattr(self._params, name))
+        if text:
+            self.view.flash(text)
+        self._sync_controls()
+        if name in SOURCE_KEYS:
+            self._sync_source()
+        self._changed()
+
+    def _apply(self, values: dict, caption: str | None = None) -> None:
+        for k, val in values.items():
+            setattr(self._params, k, val)
+        self._params = self._params.clamped()
+        if caption:
+            self.view.flash(caption)
+        self._sync_all()
+        self._changed(reframe=True)
+        self._commit_now()
 
     def _set_source(self, source: str) -> None:
         if self._loading or not source:
             return
         self._params.source = source
         self._sync_source()
-        self._schedule()
+        self._sync_controls()
+        self._changed(reframe=True)
+        self._commit_now()
 
-    def _schedule(self) -> None:
+    def _changed(self, reframe: bool = False) -> None:
+        self._update_export_info()
+        self._reframe_next = reframe or getattr(self, "_reframe_next", False)
+        if self.synchronous:
+            self._draft()
+            self.regenerate()
+            self._commit()
+            return
+        self._draft_timer.start()
+        self._refine_timer.start()
+        self._commit_timer.start()
+
+    # ------------------------------------------------------------------ #
+    # History                                                            #
+    # ------------------------------------------------------------------ #
+    def _in_gesture(self) -> bool:
+        """A control is still in the hand."""
+        if any(w._grab for w in (self.dial, self.section, self.plan,
+                                 self.timeline)):
+            return True
+        return any(r.slider.isSliderDown() for r in self.rows.values())
+
+    def _commit(self) -> None:
+        if self._in_gesture() or (
+                not self.synchronous
+                and QGuiApplication.mouseButtons() != Qt.MouseButton.NoButton):
+            self._commit_timer.start()          # still dragging
+            return
+        state = self._params.to_dict()
+        if self._hist_at >= 0 and self._history[self._hist_at] == state:
+            return
+        del self._history[self._hist_at + 1:]
+        self._history.append(state)
+        if len(self._history) > 200:
+            self._history.pop(0)
+        self._hist_at = len(self._history) - 1
+
+    def _commit_now(self) -> None:
+        self._commit_timer.stop()
+        self._commit()
+
+    def undo(self) -> None:
+        self._commit_now()
+        if self._hist_at <= 0:
+            self.status.emit("niente da annullare")
+            return
+        self._hist_at -= 1
+        self._restore_history()
+
+    def redo(self) -> None:
+        if self._hist_at >= len(self._history) - 1:
+            self.status.emit("niente da ripetere")
+            return
+        self._hist_at += 1
+        self._restore_history()
+
+    def _restore_history(self) -> None:
+        self._params = ReliefParams.from_dict(self._history[self._hist_at])
+        if self._params.source.startswith("file:"):
+            self._file_path = self._params.source[5:]
+        self._sync_all()
         self._update_export_info()
         if self.synchronous:
+            self._draft()
             self.regenerate()
         else:
-            self._timer.start()
+            self._draft_timer.start()
+            self._refine_timer.start()
 
+    # ------------------------------------------------------------------ #
+    # Actions                                                            #
+    # ------------------------------------------------------------------ #
     def reset_params(self) -> None:
-        source, variant, start = (self._params.source, self._params.variant,
-                                  self._params.start_s)
-        res = self._params.resolution_mm
-        self._params = ReliefParams(source=source, variant=variant,
-                                    start_s=start, resolution_mm=res)
+        keep = {k: getattr(self._params, k)
+                for k in ("source", "variant", "start_s", "resolution_mm")}
+        self._params = ReliefParams(**keep)
         self._sync_all()
-        self._schedule()
+        self._changed(reframe=True)
+        self._commit_now()
 
     def new_variant(self) -> None:
-        current = self._params.variant
-        value = current
-        while value == current:
-            value = random.randint(1, 9999)
-        self._variant.setValue(value)      # -> _set("variant")
+        """Simulated: another variant. Recordings and files: another
+        stretch of the signal."""
+        if self._params.source.startswith("sim:"):
+            current = self._params.variant
+            value = current
+            while value == current:
+                value = random.randint(1, 9999)
+            self._apply({"variant": value}, caption=f"variante {value}")
+        else:
+            top = max(0.0, self._source_seconds - self._params.field_s)
+            start = round(random.uniform(0.0, top), 1) if top > 0 else 0.0
+            self._apply({"start_s": start},
+                        caption=f"inizio {number(start, 1)} s")
+
+    def apply_preset(self, key: str) -> None:
+        for k, caption, _tip, overrides in PRESETS:
+            if k == key:
+                values = {n: getattr(ReliefParams, n) for n in _PRESET_KEYS}
+                values.update(overrides)
+                self._apply(values, caption=caption)
+                return
+
+    def current_preset(self) -> str | None:
+        for k, _c, _t, overrides in PRESETS:
+            values = {n: getattr(ReliefParams, n) for n in _PRESET_KEYS}
+            values.update(overrides)
+            if all(abs(getattr(self._params, n) - v) < 1e-6
+                   if isinstance(v, float) else getattr(self._params, n) == v
+                   for n, v in values.items()):
+                return k
+        return None
 
     def set_params(self, params: ReliefParams) -> None:
         self._params = params.clamped()
         if self._params.source.startswith("file:"):
             self._file_path = self._params.source[5:]
         self._sync_all()
-        self._schedule()
+        self._changed(reframe=True)
+        self._commit_now()
 
     # ------------------------------------------------------------------ #
     # Sources                                                            #
@@ -656,8 +1028,8 @@ class PrintPanel(QWidget):
         return "archive"
 
     def _choose_mode(self, mode: str) -> None:
-        """A source button: the page, and the last choice of that kind."""
-        if mode == self._mode() and not self._loading:
+        """A source button: its page, and the last choice of that kind."""
+        if mode == self._mode():
             self._pages.setCurrentIndex(("sim", "archive", "file")
                                         .index(mode))
             return
@@ -716,14 +1088,13 @@ class PrintPanel(QWidget):
         complete one)."""
         self.refresh_archive()
         key = f"rec:{rec_id}"
-        try:
-            meta = next(m for m in self._archive.list() if m.rec_id == rec_id)
+        meta = next((m for m in self._archive.list()
+                     if m.rec_id == rec_id), None)
+        if meta is not None and meta.session:
             session_key = f"session:{meta.session}"
-            if meta.session and any(c.key == session_key
-                                    for c in self._choices):
+            if any(c.key == session_key for c in self._choices):
                 key = session_key
-        except StopIteration:
-            pass
+        self.show_step(0)
         self._set_source(key)
 
     def _ask_file(self) -> None:
@@ -739,37 +1110,82 @@ class PrintPanel(QWidget):
 
     def open_file(self, path: str) -> None:
         self._file_path = path
-        self._waves_cache.pop("file:" + path, None)
+        with self._waves_lock:
+            self._waves_cache.pop("file:" + path, None)
         self._set_source("file:" + path)
+
+    def _wave_key(self, source: str, variant: int) -> str:
+        return source if not source.startswith("sim:") \
+            else f"{source}#{variant}"
+
+    def _cached_waves(self):
+        with self._waves_lock:
+            return self._waves_cache.get(
+                self._wave_key(self._params.source, self._params.variant))
 
     def _waves(self, source: str, variant: int):
         """The waves of a source (cached; simulated ones per variant)."""
-        key = source if not source.startswith("sim:") \
-            else f"{source}#{variant}"
-        if key in self._waves_cache:
-            return self._waves_cache[key]
+        key = self._wave_key(source, variant)
+        with self._waves_lock:
+            if key in self._waves_cache:
+                return self._waves_cache[key]
         if source.startswith("sim:"):
             waves = sources.sim_waves(source, variant)
         elif source.startswith("file:"):
             waves = sources.file_waves(source[5:])
         else:
             waves = sources.archive_waves(self._archive, source)
-        if len(self._waves_cache) > 6:
-            self._waves_cache.clear()
-        self._waves_cache[key] = waves
+        with self._waves_lock:
+            if len(self._waves_cache) > 6:
+                self._waves_cache.clear()
+            self._waves_cache[key] = waves
         return waves
 
     # ------------------------------------------------------------------ #
     # Showing the values                                                 #
     # ------------------------------------------------------------------ #
+    def _sync_controls(self) -> None:
+        """Every control to the parameters (the one in the hand too: it
+        already shows the same value)."""
+        p = self._params
+        self._loading = True
+        try:
+            for name, row in self.rows.items():
+                if name == "start_s":
+                    continue
+                row.set_value(getattr(p, name))
+            self._start.set_value(p.start_s)
+            self._band.setCurrentIndex(max(0, self._band.findData(p.band)))
+            self._variant.setValue(p.variant)
+        finally:
+            self._loading = False
+        self.dial.set_values(p.direction_deg, p.cross_deg, p.fan_deg,
+                             p.width_mm, p.length_mm, p.squareness,
+                             self.family_names())
+        self.section.set_values(length_mm=p.length_mm, mean_mm=p.mean_mm,
+                                peaks_mm=p.peaks_mm,
+                                valleys_mm=p.valleys_mm, min_mm=p.min_mm,
+                                rim_mm=p.rim_mm, fade_mm=p.fade_mm)
+        fits = True
+        if self._report is not None and self.bed() is not None:
+            fits = self._report.bed_fit != "no"
+        self.plan.set_values(p.width_mm, p.length_mm, p.squareness,
+                             self.bed(), fits)
+        self.timeline.set_window(p.start_s, p.field_s)
+        self._crests.setText(self._crest_text())
+        self.presets.set_current(self.current_preset())
+
+    def _crest_text(self) -> str:
+        p = self._params
+        _c, lo, hi = BANDS[p.band]
+        crests = max(1.0, (lo + hi) / 2.0 * p.field_s)
+        spacing = p.length_mm / crests
+        return (f"Circa {crests:.0f} creste per famiglia lungo la lastra, "
+                f"una ogni {mm(spacing, 0)} circa.")
+
     def _sync_all(self) -> None:
         self._loading = True
         try:
-            p = self._params
-            for name, row in self.rows.items():
-                row.set_value(getattr(p, name))
-            self._band.setCurrentIndex(max(0, self._band.findData(p.band)))
-            self._variant.setValue(p.variant)
             self._bed.setCurrentIndex(self._bed_index)
             for key, b in self._fmt_buttons.items():
                 b.setChecked(key == self._format)
@@ -777,6 +1193,7 @@ class PrintPanel(QWidget):
         finally:
             self._loading = False
         self._sync_source()
+        self._sync_controls()
         self._update_export_info()
 
     def _sync_source(self) -> None:
@@ -792,20 +1209,15 @@ class PrintPanel(QWidget):
                     max(0, self._sim_combo.findData(src)))
             elif mode == "archive":
                 if not self._choices:
-                    self._choices = sources.archive_choices(self._archive)
                     self.refresh_archive()
                 self._select_archive_item()
             else:
                 self._file_label.setText(os.path.basename(src[5:]))
-            self.rows["balance"].show_value(self._params.balance)
-            self._start.set_value(self._params.start_s)
         finally:
             self._loading = False
 
     def _fit_pages(self, index: int) -> None:
-        """The source pages take the height of the one shown, not of the
-        tallest."""
-        from PySide6.QtWidgets import QSizePolicy
+        """The source pages take the height of the one shown."""
         for i in range(self._pages.count()):
             policy = (QSizePolicy.Policy.Preferred if i == index
                       else QSizePolicy.Policy.Ignored)
@@ -815,16 +1227,16 @@ class PrintPanel(QWidget):
 
     def _show_source_info(self, label: str, seconds: float) -> None:
         self._source_label, self._source_seconds = label, seconds
-        field = self._params.field_s
-        top = max(0.0, seconds - field)
+        top = max(0.0, seconds - self._params.field_s)
         self._start.slider.blockSignals(True)
         self._start.slider.setRange(0, max(1, int(top * 10)))
         self._start.slider.blockSignals(False)
         self._start.set_value(min(self._params.start_s, top))
         text = f"{label} · {number(seconds, 0)} s di segnale"
-        if seconds < field:
-            text += (f" — più corto del campo ({number(field, 1)} s): il "
-                     "segnale si ripete")
+        if seconds < self._params.field_s:
+            text += (f" — più corto del campo "
+                     f"({number(self._params.field_s, 1)} s): il segnale "
+                     "si ripete")
         self._source_info.setText(text)
         if self._mode() == "file":
             self._file_label.setText(label)
@@ -832,21 +1244,69 @@ class PrintPanel(QWidget):
     # ------------------------------------------------------------------ #
     # Building                                                           #
     # ------------------------------------------------------------------ #
-    def preview_resolution(self) -> float:
-        """Coarse enough for a quick rebuild, never finer than the
-        export."""
-        p = self._params
-        res = max(p.resolution_mm, 0.6)
-        while estimate_triangles(p, res) > _PREVIEW_TRIANGLES and res < 5.0:
-            res *= 1.15
-        return res
+    def _draft(self) -> None:
+        """The model at once, coarse, while a control moves (only when the
+        source is already loaded; otherwise the refined build loads it)."""
+        waves = self._cached_waves()
+        if waves is None:
+            return
+        p = ReliefParams(**self._params.to_dict())
+        try:
+            mesh, _key = self._live.build(p, waves, DRAFT)
+            section = self._section(self._live, p, waves, DRAFT)
+            traces = self._traces(p, waves)
+        except Exception:  # noqa: BLE001 - the refined build reports it
+            return
+        self.view.set_mesh(mesh, self.bed(), reframe=False)
+        self.view.dims = self._dims_text(mesh)
+        self.view.badge = "bozza"
+        self.section.set_section(*section)
+        self.timeline.set_traces(*traces)
+
+    def _section(self, builder: Builder, p: ReliefParams, waves, quality):
+        from sogno_cane.print3d.builder import quality_step
+        _k, fld = builder.field(p, waves, quality_step(p, quality))
+        b = p.length_mm / 2.0
+        s = np.linspace(-b, b, 360)
+        r = fld.sample(np.zeros_like(s), s)
+        z = heights_from(p, r, b - np.abs(s))
+        return s, z
+
+    def _traces(self, p: ReliefParams, waves) -> tuple:
+        lo, hi = BANDS[p.band][1], BANDS[p.band][2]
+        out = []
+        for fam in (waves.family_a, waves.family_b):
+            seg = _segment(fam, waves.rate, p.start_s, p.field_s, (lo, hi))
+            tr = seg.sum(axis=1)
+            step = max(1, len(tr) // 600)
+            out.append(tr[::step])
+        return tuple(out)
+
+    def _envelopes(self, p: ReliefParams, waves) -> tuple:
+        key = (self._wave_key(p.source, p.variant), p.band)
+        if key in self._env_cache:
+            return self._env_cache[key]
+        lo, hi = BANDS[p.band][1], BANDS[p.band][2]
+        out = []
+        for fam in (waves.family_a, waves.family_b):
+            sig = bandpass(fam, waves.rate, lo, hi).sum(axis=1)
+            bins = 240
+            n = len(sig) // bins * bins
+            if n == 0:
+                out.append(np.abs(sig))
+                continue
+            out.append(np.sqrt((sig[:n].reshape(bins, -1) ** 2).mean(1)))
+        result = (out[0], out[1], waves.seconds)
+        if len(self._env_cache) > 8:
+            self._env_cache.clear()
+        self._env_cache[key] = result
+        return result
 
     def regenerate(self) -> None:
-        self._timer.stop()
+        self._refine_timer.stop()
         self._serial += 1
         job = _Job(self._serial, ReliefParams(**self._params.to_dict()),
-                   self.bed(), self.preview_resolution(), None)
-        self._busy.setText("calcolo dell'anteprima…")
+                   self.bed())
         self._run(job)
 
     def _run(self, job: _Job) -> None:
@@ -868,11 +1328,10 @@ class PrintPanel(QWidget):
             waves = self._waves(p.source, p.variant)
             job.source_label = waves.label
             job.source_seconds = waves.seconds
-            fld = compute_field(p, waves)
-            job.mesh = build_mesh(p, waves, resolution_mm=job.resolution,
-                                  field_=fld)
-            job.report = report(job.mesh, job.bed)
             if job.export is not None:
+                fld = compute_field(p, waves)
+                job.mesh = build_mesh(p, waves, field_=fld)
+                job.report = report(job.mesh, job.bed)
                 if not job.report.watertight:
                     job.error = ("il modello non ha superato la verifica del "
                                  "solido chiuso: il file non è stato scritto")
@@ -882,9 +1341,37 @@ class PrintPanel(QWidget):
                         job.mesh, path, fmt,
                         name=os.path.splitext(os.path.basename(path))[0],
                         params=p.to_dict())
+            else:
+                job.mesh, key = self._bg.build(p, waves, PREVIEW)
+                job.report = self._bg.report(job.mesh, key, job.bed)
+                job.section = self._section(self._bg, p, waves, PREVIEW)
+                job.envelopes = self._envelopes(p, waves)
+                job.traces = self._traces(p, waves)
+                job.plan = top_image(job.mesh, 1.2)
+                src = (p.source, p.variant)
+                if src != self._thumb_source:
+                    job.thumbs = self._thumbnails(p, waves)
         except Exception as exc:  # noqa: BLE001 - shown to the user
             job.error = str(exc) or exc.__class__.__name__
         job.seconds = time.perf_counter() - t0
+
+    def _thumbnails(self, p: ReliefParams, waves) -> dict:
+        """A picture of each starting point, with this source."""
+        out = {}
+        builder = Builder(keep=2)
+        turn = QTransform().rotate(-90)
+        for key, _c, _t, overrides in PRESETS:
+            q = ReliefParams(**p.to_dict())
+            for n in _PRESET_KEYS:
+                setattr(q, n, getattr(ReliefParams, n))
+            for n, val in overrides.items():
+                setattr(q, n, val)
+            q.width_mm, q.length_mm, q.squareness = 180.0, 300.0, 2.0
+            q.resolution_mm = 3.0
+            mesh, _k = builder.build(q, waves, DRAFT)
+            img = top_image(mesh, 0.6)
+            out[key] = img.transformed(turn)
+        return out
 
     def _on_done(self, job: _Job) -> None:
         if job.export is not None:
@@ -892,18 +1379,40 @@ class PrintPanel(QWidget):
             return
         if job.serial != self._serial:
             return                     # a newer change is on its way
-        self._busy.setText("")
         if job.error:
-            self._report_label.setText(
+            self._status.setText(
                 f"<span style='color:{ACCENT_PINK}'>Impossibile costruire il "
                 f"modello: {_esc(job.error)}</span>")
+            self._report_label.setText(self._status.text())
             self.view.set_mesh(None, self.bed())
             self._mesh, self._report = None, None
             return
         self._mesh, self._report = job.mesh, job.report
         self._show_source_info(job.source_label, job.source_seconds)
-        self.view.set_mesh(job.mesh, self.bed())
+        reframe = getattr(self, "_reframe_next", False)
+        self._reframe_next = False
+        self.view.set_mesh(job.mesh, self.bed(), reframe=reframe)
+        self.view.dims = self._dims_text(job.mesh)
+        self.view.badge = ""
+        self.view.update()
+        if job.section is not None:
+            self.section.set_section(*job.section)
+        if job.envelopes is not None:
+            self.timeline.set_signal(*job.envelopes)
+        if job.traces is not None:
+            self.timeline.set_traces(*job.traces)
+        if job.plan is not None:
+            self.plan.set_image(job.plan)
+        if job.thumbs:
+            self._thumb_source = (job.params.source, job.params.variant)
+            for key, img in job.thumbs.items():
+                self.presets.tiles[key].set_image(img)
+        self._sync_controls()
         self._show_report()
+
+    def _dims_text(self, mesh) -> str:
+        sx, sy, sz = np.ptp(mesh.vertices, axis=0)
+        return f"{number(sx, 0)} × {number(sy, 0)} × {number(sz, 1)} mm"
 
     # ------------------------------------------------------------------ #
     # Checks                                                             #
@@ -913,35 +1422,45 @@ class PrintPanel(QWidget):
         if r is None:
             return
         sx, sy, sz = r.size_mm
-        lines = [
-            f"Ingombro {number(sx, 0)} × {number(sy, 0)} × "
-            f"{number(sz, 1)} mm · volume {number(r.volume_cm3, 0)} cm³, "
-            f"circa {number(r.mass_pla_g, 0)} g di PLA a riempimento pieno.",
-            f"Spessore minimo {mm(r.thinnest_mm)} · pendenza massima della "
-            f"superficie {r.steepest_deg:.0f}° · base piana: nessun supporto.",
-        ]
-        if r.watertight:
-            lines.append(f"<span style='color:{NEON_LIME}'>Solido chiuso e "
-                         "manifold: lo slicer lo legge senza riparazioni."
-                         "</span>")
-        else:
-            lines.append(f"<span style='color:{ACCENT_PINK}'>Il solido non "
-                         "supera la verifica (bordi aperti o piegati): "
-                         "l'esportazione è bloccata.</span>")
+        ok = (f"<span style='color:{NEON_LIME}'>✓ Solido chiuso e manifold"
+              "</span>" if r.watertight else
+              f"<span style='color:{ACCENT_PINK}'>✗ Il solido non supera la "
+              "verifica: esportazione bloccata</span>")
+        size = (f"{number(sx, 0)} × {number(sy, 0)} × {number(sz, 1)} mm · "
+                f"{number(r.volume_cm3, 0)} cm³ · circa "
+                f"{number(r.mass_pla_g, 0)} g di PLA")
+        bed_line = ""
         bed = r.bed
         if bed is not None:
-            size = f"{number(bed[0], 0)} × {number(bed[1], 0)} mm"
+            bsize = f"{number(bed[0], 0)} × {number(bed[1], 0)} mm"
             if r.bed_fit == "dritto":
-                lines.append(f"Entra nel piano {size}.")
+                bed_line = f"Entra nel piano {bsize}."
             elif r.bed_fit == "ruotato":
-                lines.append(f"Entra nel piano {size} ruotato di "
-                             f"{r.bed_angle_deg:.0f}° nello slicer.")
+                bed_line = (f"Entra nel piano {bsize} ruotato di "
+                            f"{r.bed_angle_deg:.0f}° nello slicer.")
             else:
-                lines.append(
-                    f"<span style='color:{ACCENT_PINK}'>Non entra nel piano "
-                    f"{size} (5 mm di margine per lato): ridurre larghezza o "
-                    "lunghezza, o scegliere un piano più grande.</span>")
+                bed_line = (f"<span style='color:{ACCENT_PINK}'>Non entra "
+                            f"nel piano {bsize} (5 mm di margine per lato): "
+                            "ridurre larghezza o lunghezza, o scegliere un "
+                            "piano più grande.</span>")
+        self._status.setText(" · ".join(x for x in (ok, size) if x)
+                             + (("<br>" + bed_line) if bed_line else ""))
+        lines = [
+            f"Ingombro {size}, a riempimento pieno.",
+            f"Spessore minimo {mm(r.thinnest_mm)} · pendenza massima della "
+            f"superficie {r.steepest_deg:.0f}° · base piana: nessun "
+            "supporto.",
+            ok.replace("✓ ", "").replace("✗ ", "")
+            + (": lo slicer lo legge senza riparazioni." if r.watertight
+               else "."),
+        ]
+        if bed_line:
+            lines.append(bed_line)
         self._report_label.setText("<br>".join(lines))
+        fits = r.bed_fit != "no" if bed is not None else True
+        p = self._params
+        self.plan.set_values(p.width_mm, p.length_mm, p.squareness,
+                             self.bed(), fits)
 
     @property
     def report(self):
@@ -959,14 +1478,18 @@ class PrintPanel(QWidget):
             return
         self._bed_index = max(0, index)
         if self._mesh is not None:
-            self._report = report(self._mesh, self.bed())
-            self.view.set_mesh(self._mesh, self.bed())
+            self._report = self._bg.report(
+                self._mesh, self._mesh.info.get("topology"), self.bed()) \
+                if self._mesh.info.get("topology") else \
+                report(self._mesh, self.bed())
+            self.view.set_mesh(self._mesh, self.bed(), reframe=False)
             self._show_report()
 
     def _on_resolution(self, value: float) -> None:
         self._params.resolution_mm = value
         self._params = self._params.clamped()
         self._update_export_info()
+        self._commit_timer.start()
 
     def _set_format(self, fmt: str) -> None:
         self._format = fmt
@@ -979,8 +1502,11 @@ class PrintPanel(QWidget):
         tri = estimate_triangles(self._params)
         size = estimate_bytes(self._format, tri)
         prefix = "" if self._format == "stl" else "circa "
-        text = (f"Il file avrà {_thousands(tri)} triangoli, "
-                f"{prefix}{_megabytes(size)}.")
+        caption = FORMATS[self._format][0]
+        text = (f"File {caption}, {mm(self._params.resolution_mm)} di "
+                f"risoluzione: {_thousands(tri)} triangoli, "
+                f"{prefix}{_megabytes(size)}. Si cambiano nel passo "
+                "STAMPA.")
         if self._last_export:
             text = (f"Ultimo modello salvato: {_esc(self._last_export)}"
                     f"<br>{text}")
@@ -1002,7 +1528,7 @@ class PrintPanel(QWidget):
         filters = ";;".join(f"{caption} (*{e})"
                             for caption, e in FORMATS.values())
         chosen = f"{FORMATS[self._format][0]} (*{ext})"
-        path, selected = QFileDialog.getSaveFileName(
+        path, _sel = QFileDialog.getSaveFileName(
             self, "Esporta il modello 3D",
             os.path.join(start, self.default_name() + ext), filters, chosen)
         if path:
@@ -1017,18 +1543,16 @@ class PrintPanel(QWidget):
             path += FORMATS[fmt][1]
         self._export_dir = os.path.dirname(path)
         self._busy_export = True
-        self._export_btn.setEnabled(False)
         self._export_btn.setText("ESPORTAZIONE IN CORSO…")
         self._export_info.setText(
             f"Costruzione del modello a {mm(self._params.resolution_mm)} "
-            "e verifica…")
+            "e verifica completa…")
         job = _Job(0, ReliefParams(**self._params.to_dict()), self.bed(),
-                   None, (path, fmt))
+                   (path, fmt))
         self._run(job)
 
     def _finish_export(self, job: _Job) -> None:
         self._busy_export = False
-        self._export_btn.setEnabled(True)
         self._export_btn.setText("ESPORTA MODELLO…")
         path = job.export[0]
         if job.error:
@@ -1095,9 +1619,8 @@ class PrintPanel(QWidget):
             params.source = ReliefParams.source
             self.status.emit("il file EEG di quel modello non c'è più: "
                              "onde dall'EEG simulato")
-        elif (src.startswith("rec:") or src.startswith("session:")) and \
-                not any(c.key == src for c in
-                        sources.archive_choices(self._archive)):
+        elif src.startswith(("rec:", "session:")) and not any(
+                c.key == src for c in sources.archive_choices(self._archive)):
             params.source = ReliefParams.source
             self.status.emit("la registrazione di quel modello non è "
                              "nell'archivio: onde dall'EEG simulato")
@@ -1109,7 +1632,8 @@ class PrintPanel(QWidget):
     def state(self) -> dict:
         return {"params": self._params.to_dict(),
                 "bed": self._bed_index, "format": self._format,
-                "export_dir": self._export_dir, "file": self._file_path}
+                "export_dir": self._export_dir, "file": self._file_path,
+                "isolines": self._iso_btn.isChecked()}
 
     def _restore(self) -> None:
         if self._settings is None:
@@ -1125,6 +1649,7 @@ class PrintPanel(QWidget):
         self._format = fmt if fmt in FORMATS else "stl"
         self._export_dir = str(data.get("export_dir", "") or "")
         self._file_path = str(data.get("file", "") or "")
+        self._iso_btn.setChecked(bool(data.get("isolines", False)))
         src = self._params.source
         if src.startswith("file:") and not os.path.exists(src[5:]):
             self._params.source = ReliefParams.source
@@ -1174,5 +1699,5 @@ def _downloads() -> str:
     return d if os.path.isdir(d) else home
 
 
-__all__ = ["BEDS", "FORMAT_NOTES", "PrintPanel", "estimate_bytes",
-           "read_params_file"]
+__all__ = ["BEDS", "FORMAT_NOTES", "PRESETS", "PrintPanel", "SHAPES",
+           "estimate_bytes", "read_params_file"]

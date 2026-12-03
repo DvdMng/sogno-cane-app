@@ -15,13 +15,21 @@ from __future__ import annotations
 import math
 
 import numpy as np
-from PySide6.QtCore import QPointF, QRectF, Qt, Signal
-from PySide6.QtGui import QColor, QImage, QMatrix4x4, QPainter, QPen, QVector3D
+from PySide6.QtCore import QPointF, QRectF, Qt, QTimer
+from PySide6.QtGui import (
+    QColor,
+    QFont,
+    QImage,
+    QMatrix4x4,
+    QPainter,
+    QPen,
+    QVector3D,
+)
 from PySide6.QtWidgets import QWidget
 
 from sogno_cane.print3d.solid import Mesh
 from sogno_cane.ui.landscape_gl import gl_available
-from sogno_cane.ui.theme import BG_DEEP, BORDER_DIM, TEXT_DIM
+from sogno_cane.ui.theme import ACCENT_CYAN, BG_DEEP, BORDER_DIM, TEXT, TEXT_DIM
 
 try:
     from PySide6.QtOpenGL import (
@@ -66,14 +74,19 @@ attribute vec3 a_pos;
 attribute vec3 a_nrm;
 uniform mat4 u_mvp;
 varying vec3 v_nrm;
+varying float v_z;
 void main() {
     v_nrm = a_nrm;
+    v_z = a_pos.z;
     gl_Position = u_mvp * vec4(a_pos, 1.0);
 }
 """
 
 _FRAGMENT = """
 varying vec3 v_nrm;
+varying float v_z;
+uniform float u_iso;
+uniform vec3 u_isocol;
 uniform vec3 u_key;
 uniform vec3 u_fill;
 uniform vec3 u_colour;
@@ -88,7 +101,15 @@ void main() {
     float fill = max(dot(n, u_fill), 0.0);
     float sky = 0.5 + 0.5 * n.z;
     float light = 0.16 + 0.62 * key + 0.14 * fill + 0.12 * sky;
-    gl_FragColor = vec4(u_colour * light, 1.0);
+    vec3 col = u_colour * light;
+    if (u_iso > 0.0 && n.z > 0.15) {
+        float q = v_z / u_iso;
+        float d = abs(fract(q + 0.5) - 0.5);
+        float w = max(fwidth(q), 1e-4);
+        float line = 1.0 - smoothstep(0.0, 1.3 * w, d);
+        col = mix(col, u_isocol, 0.8 * line);
+    }
+    gl_FragColor = vec4(col, 1.0);
 }
 """
 
@@ -108,9 +129,12 @@ def render_arrays(mesh: Mesh) -> np.ndarray:
     f = mesh.faces
     fn = np.cross(v[f[:, 1]] - v[f[:, 0]], v[f[:, 2]] - v[f[:, 0]])
     top = f[:mesh.top_faces]
-    vn = np.zeros_like(v)
-    for k in range(3):
-        np.add.at(vn, top[:, k], fn[:mesh.top_faces])
+    # Sum of the face normals around each vertex (bincount: much faster
+    # than np.add.at, which matters while a control is being dragged).
+    idx = top.reshape(-1)
+    tfn = np.repeat(fn[:mesh.top_faces], 3, axis=0)
+    vn = np.stack([np.bincount(idx, weights=tfn[:, c], minlength=len(v))
+                   for c in range(3)], axis=1)
     length = np.linalg.norm(vn, axis=1, keepdims=True)
     length[length < 1e-12] = 1.0
     vn /= length
@@ -200,13 +224,104 @@ class Orbit:
         self.pan -= (dx * right - dy * up) * per_px
 
 
+def iso_step(height_mm: float) -> float:
+    """Contour spacing for a relief this high: 0.5, 1 or 2 mm."""
+    if height_mm <= 8.0:
+        return 0.5
+    if height_mm <= 30.0:
+        return 1.0
+    return 2.0
+
+
 class _Mouse:
-    """The navigation shared by both views."""
+    """The navigation shared by both views, the framing (eased, so the
+    model keeps its size on screen while a control changes it and the
+    view follows calmly afterwards) and the writing over the picture."""
 
     def _nav_init(self) -> None:
         self.orbit = Orbit()
         self._last: QPointF | None = None
         self._moving = False
+        self.frame_goal = (180.0, 300.0, 20.0)
+        self.frame_shown = (180.0, 300.0, 20.0)
+        self._framed = False
+        self.dims = ""
+        self.badge = ""
+        self.flash_text = ""
+        self.isolines = False
+        self._iso_step = 1.0
+        self._flash_timer = QTimer(self)
+        self._flash_timer.setSingleShot(True)
+        self._flash_timer.setInterval(1400)
+        self._flash_timer.timeout.connect(self._clear_flash)
+        self._ease = QTimer(self)
+        self._ease.setInterval(16)
+        self._ease.timeout.connect(self._ease_frame)
+
+    def _size(self):
+        return self.frame_shown
+
+    def frame(self, size3, at_once: bool = False) -> None:
+        """Frame a model (or bed) of ``size3`` mm."""
+        self.frame_goal = tuple(float(v) for v in size3)
+        if at_once or not self._framed:
+            self.frame_shown = self.frame_goal
+            self._framed = True
+            self.update()
+        elif not self._ease.isActive():
+            self._ease.start()
+
+    def _ease_frame(self) -> None:
+        shown = np.array(self.frame_shown)
+        goal = np.array(self.frame_goal)
+        shown += (goal - shown) * 0.18
+        if np.abs(goal - shown).max() < 0.2:
+            shown = goal
+            self._ease.stop()
+        self.frame_shown = tuple(float(v) for v in shown)
+        self.update()
+
+    def flash(self, text: str) -> None:
+        """Show what is changing, large, for a moment."""
+        self.flash_text = text
+        self._flash_timer.start()
+        self.update()
+
+    def _clear_flash(self) -> None:
+        self.flash_text = ""
+        self.update()
+
+    def set_isolines(self, on: bool) -> None:
+        self.isolines = bool(on)
+        self.update()
+
+    def _draw_overlay(self, p: QPainter) -> None:
+        font = QFont(self.font())
+        font.setPointSizeF(9.0)
+        font.setLetterSpacing(QFont.SpacingType.PercentageSpacing, 106)
+        p.setFont(font)
+        if self.dims:
+            p.setPen(QColor(TEXT))
+            p.drawText(QRectF(12, 8, self.width() - 24, 18),
+                       Qt.AlignmentFlag.AlignLeft, self.dims)
+        if self.isolines:
+            p.setPen(QColor(ACCENT_CYAN))
+            p.drawText(QRectF(12, 26, self.width() - 24, 18),
+                       Qt.AlignmentFlag.AlignLeft,
+                       "isolinee ogni " + f"{self._iso_step:g}".replace(
+                           ".", ",") + " mm")
+        if self.badge:
+            p.setPen(QColor(TEXT_DIM))
+            p.drawText(QRectF(12, self.height() - 24, self.width() - 24, 18),
+                       Qt.AlignmentFlag.AlignRight, self.badge)
+        if self.flash_text:
+            big = QFont(font)
+            big.setPointSizeF(15.0)
+            big.setBold(True)
+            p.setFont(big)
+            p.setPen(QColor(ACCENT_CYAN))
+            p.drawText(QRectF(0, 10, self.width(), 30),
+                       Qt.AlignmentFlag.AlignHCenter, self.flash_text)
 
     def mousePressEvent(self, event) -> None:  # noqa: N802 - Qt name
         self._last = event.position()
@@ -254,23 +369,25 @@ class ModelGLView(_Mouse, _GLBase):
         self._arrays: np.ndarray | None = None
         self._lines: np.ndarray | None = None
         self._bed_outline: np.ndarray | None = None
-        self._size3 = (180.0, 300.0, 20.0)
         self._dirty = False
         self._gl = None
         self._msaa = None
         self._msaa_ok = True
 
-    def _size(self):
-        return self._size3
-
     def set_mesh(self, mesh: Mesh | None,
-                 bed: tuple[float, float] | None = None) -> None:
+                 bed: tuple[float, float] | None = None,
+                 reframe: bool = True) -> None:
+        """Show ``mesh``. With ``reframe`` False (a control is moving) the
+        framing stays, so the model is seen growing or shrinking."""
         if mesh is None:
             self._arrays = None
         else:
             self._arrays = render_arrays(mesh)
-            self._size3 = tuple(float(s) for s in np.ptp(mesh.vertices, 0))
-        extent = max(self._size3[0], self._size3[1])
+            size = tuple(float(v) for v in np.ptp(mesh.vertices, 0))
+            self._iso_step = iso_step(size[2])
+            if reframe or not self._framed:
+                self.frame(size)
+        extent = max(self.frame_goal[0], self.frame_goal[1])
         self._lines = bed_lines(bed, extent)
         self._bed_outline = _outline_lines(bed)
         self._dirty = True
@@ -356,6 +473,10 @@ class ModelGLView(_Mouse, _GLBase):
             ex.glBlitFramebuffer(0, 0, w, h, 0, 0, w, h,
                                  _GL_COLOR_BUFFER_BIT, _GL_NEAREST)
             f.glBindFramebuffer(_GL_FRAMEBUFFER, target)
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        self._draw_overlay(p)
+        p.end()
 
     def _render(self, f, w: int, h: int) -> None:
         bg = QColor(BG_DEEP)
@@ -369,13 +490,18 @@ class ModelGLView(_Mouse, _GLBase):
         gl = self._gl
         p = gl["program"]
         p.bind()
-        mvp, _eye = self.orbit.matrices(self._size3, w, h)
+        mvp, _eye = self.orbit.matrices(self.frame_shown, w, h)
         p.setUniformValue("u_mvp", mvp)
         key, fill = _unit(_KEY), _unit(_FILL)
         p.setUniformValue("u_key", *[float(c) for c in key])
         p.setUniformValue("u_fill", *[float(c) for c in fill])
         col = QColor(MODEL_COLOUR)
         p.setUniformValue("u_colour", col.redF(), col.greenF(), col.blueF())
+        p.setUniformValue1f("u_iso", float(self._iso_step
+                                           if self.isolines else 0.0))
+        iso = QColor(ACCENT_CYAN)
+        p.setUniformValue("u_isocol", iso.redF() * 0.8, iso.greenF() * 0.8,
+                          iso.blueF() * 0.8)
         f.glEnable(_GL_DEPTH_TEST)
         f.glDepthFunc(_GL_LEQUAL)
         f.glEnable(_GL_BLEND)
@@ -404,7 +530,11 @@ class ModelGLView(_Mouse, _GLBase):
         draw("lines", _GL_LINES, grid, 0.55)
         draw("edge", _GL_LINES, QColor(TEXT_DIM), 0.9)
         draw("vbo", _GL_TRIANGLES, None)
+        # Leave the state as QPainter expects it (the overlay follows).
+        p.disableAttributeArray(0)
+        p.disableAttributeArray(1)
         p.release()
+        f.glDisable(_GL_DEPTH_TEST)
 
     def grab_image(self) -> QImage:
         return self.grabFramebuffer()
@@ -432,20 +562,22 @@ class ModelPainterView(_Mouse, QWidget):
         self._nav_init()
         self.setMinimumSize(320, 240)
         self._image: QImage | None = None
-        self._size3 = (180.0, 300.0, 20.0)
+        self._model = (180.0, 300.0, 20.0)
         self._bed: tuple[float, float] | None = None
 
-    def _size(self):
-        return self._size3
-
     def set_mesh(self, mesh: Mesh | None,
-                 bed: tuple[float, float] | None = None) -> None:
+                 bed: tuple[float, float] | None = None,
+                 reframe: bool = True) -> None:
         self._bed = bed
         if mesh is None:
             self._image = None
         else:
-            self._size3 = tuple(float(s) for s in np.ptp(mesh.vertices, 0))
-            self._image = top_image(mesh)
+            self._model = tuple(float(v) for v in np.ptp(mesh.vertices, 0))
+            self._iso_step = iso_step(self._model[2])
+            if reframe or not self._framed:
+                self.frame(self._model)
+            draft = mesh.info.get("quality") == "bozza"
+            self._image = top_image(mesh, 0.8 if draft else 2.0)
         self.update()
 
     def paintEvent(self, event) -> None:  # noqa: N802 - Qt name
@@ -454,9 +586,9 @@ class ModelPainterView(_Mouse, QWidget):
         if self._image is None:
             p.end()
             return
-        sx, sy = self._size3[0], self._size3[1]
-        span_w = max(sx, self._bed[0] if self._bed else 0.0)
-        span_h = max(sy, self._bed[1] if self._bed else 0.0)
+        sx, sy = self._model[0], self._model[1]
+        span_w = max(self.frame_shown[0], self._bed[0] if self._bed else 0.0)
+        span_h = max(self.frame_shown[1], self._bed[1] if self._bed else 0.0)
         scale = min(self.width() / span_w, self.height() / span_h) * 0.92
         scale /= self.orbit.distance
         cx = self.width() / 2.0 - self.orbit.pan[0] * scale
@@ -469,6 +601,7 @@ class ModelPainterView(_Mouse, QWidget):
                         sx * scale, sy * scale)
         p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
         p.drawImage(target, self._image)
+        self._draw_overlay(p)
         p.end()
 
     def grab_image(self) -> QImage:

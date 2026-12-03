@@ -51,6 +51,8 @@ class ArchivePanel(QWidget):
     load_to_dog = Signal(object)     # LoadedEEG
     # A UOMO+CANE session: (human LoadedEEG or None, dog LoadedEEG or None).
     load_session = Signal(object, object)
+    # The selected recording to the STAMPA 3D tab (its rec_id).
+    make_model = Signal(str)
 
     def __init__(
         self, archive: Archive, parent: QWidget | None = None
@@ -149,6 +151,12 @@ class ArchivePanel(QWidget):
         )
         self._play_session_btn.clicked.connect(self._do_load_session)
         actions.addWidget(self._play_session_btn)
+        self._model_btn = QPushButton("MODELLO 3D")
+        self._model_btn.setToolTip(
+            "Apre la registrazione nella scheda STAMPA 3D: le sue onde\n"
+            "disegnano il rilievo (con la sessione uomo + cane, se c'è).")
+        self._model_btn.clicked.connect(self._do_make_model)
+        actions.addWidget(self._model_btn)
         self._refresh_btn = QPushButton("AGGIORNA")
         self._refresh_btn.clicked.connect(self.refresh)
         actions.addWidget(self._refresh_btn)
@@ -211,10 +219,16 @@ class ArchivePanel(QWidget):
         for b in (
             self._rename_btn, self._csv_btn, self._del_btn,
             self._trim_btn, self._play_human_btn, self._play_dog_btn,
+            self._model_btn,
         ):
             b.setEnabled(on)
         if not on:
             self._play_session_btn.setEnabled(False)
+
+    def _do_make_model(self) -> None:
+        rec_id = self._selected_id()
+        if rec_id is not None:
+            self.make_model.emit(rec_id)
 
     def _session_of(self, rec_id: str) -> list:
         """The recordings started together with ``rec_id`` (itself too)."""

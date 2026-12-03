@@ -1,5 +1,54 @@
 # Changelog
 
+## 0.10.0 — STAMPA 3D: lastre in rilievo dalle onde dell'EEG
+
+Una nuova scheda, **STAMPA 3D**, genera modelli da stampare in 3D sul
+modello di riferimento «test3 smooth15»: una lastra a base piana con un
+rilievo di creste incrociate.
+
+- **Come nasce il rilievo.** Ogni canale dell'EEG attraversa la lastra come
+  un'onda: il tempo del segnale scorre lungo la sua direzione, e una cresta
+  del segnale diventa una cresta sulla lastra. I canali formano due
+  famiglie con direzioni diverse (l'uomo e il cane, oppure gli elettrodi
+  frontali e quelli posteriori di una sola cuffia); dove si incrociano
+  nasce il rilievo.
+- **Sorgente delle onde**, in tre modi:
+  - EEG simulato (uomo e cane, solo uomo, solo cane), con un numero di
+    variante: lo stesso numero dà sempre lo stesso modello;
+  - ARCHIVIO: le registrazioni fatte con ● REGISTRA UOMO+CANE compaiono
+    come una sola sessione, uomo contro cane; le altre una per una. In
+    ARCHIVIO il pulsante MODELLO 3D apre la registrazione scelta
+    direttamente nella nuova scheda;
+  - FILE: un file EEG esterno (EDF/BDF, CSV/TXT, NPZ/NPY, file del Recorder
+    g.tec), letto dove si trova.
+  Il cursore «inizio» sceglie il punto del segnale da cui partire.
+- **Onde:** banda di frequenze, campo (quanti secondi di EEG attraversano
+  la lastra: più secondi, onde più fitte), direzione, incrocio fra le due
+  famiglie, ventaglio dei canali, equilibrio fra le famiglie, irregolarità.
+- **Rilievo:** quota media, altezza delle cime e profondità delle valli
+  regolabili separatamente, profilo delle creste (piene o aguzze),
+  levigatura.
+- **Forma:** larghezza e lunghezza (30–400 mm), contorno da ellisse a
+  rettangolo arrotondato, spessore al bordo, raccordo del rilievo verso il
+  bordo, spessore minimo.
+- **Anteprima** del modello sul piano della stampante, navigabile con il
+  mouse, con le viste tre quarti, dall'alto e di lato; si aggiorna mentre
+  si regolano i cursori.
+- **Verifica per la stampa:** ingombro, volume e peso indicativo in PLA,
+  spessore minimo, pendenza massima, solido chiuso e manifold, e se il
+  modello entra nel piano della stampante scelta (dritto o ruotato).
+- **Esportazione** in STL binario, 3MF (con unità di misura e parametri) e
+  OBJ, alla risoluzione scelta. Il file viene scritto solo se il modello
+  supera la verifica. I parametri si possono salvare in un file e
+  ricaricare, anche da un .3mf esportato da qui; restano al riavvio.
+
+Ogni modello, con qualunque combinazione di parametri, è un solido chiuso e
+manifold appoggiato su una base piana: nessun bordo aperto, nessun
+triangolo degenere, nessuna piega della superficie, nessun supporto
+necessario.
+
+Test: +41, **376 totali**.
+
 ## 0.9.13 — navigazione della vista 3D fluida
 
 - **Movimento morbido.** Il mouse dice dove andare e la vista ci arriva in

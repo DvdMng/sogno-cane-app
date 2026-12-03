@@ -306,6 +306,13 @@ QListWidget {{
     font-size: 9pt;
     letter-spacing: 0;
 }}
+QListWidget::item {{ padding: 4px 6px; border-left: 3px solid transparent; }}
+QListWidget::item:selected {{
+    color: {TEXT};
+    background-color: rgba(255, 61, 138, 45);
+    border-left: 3px solid {ACCENT_PINK};
+}}
+QListWidget::item:hover:!selected {{ background-color: rgba(91, 233, 255, 18); }}
 
 QTabWidget::pane {{
     border: 1px solid {BORDER_DIM};
@@ -346,6 +353,9 @@ QScrollBar::handle:vertical {{
 }}
 QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {{
     background: transparent; height: 0;
+}}
+QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical {{
+    background: transparent;
 }}
 """
 

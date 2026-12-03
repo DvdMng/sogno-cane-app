@@ -41,6 +41,7 @@ from sogno_cane.ui.landscape_view import (
 )
 from sogno_cane.ui.mapping_panel import MappingPanel
 from sogno_cane.ui.midi_monitor import MidiMonitor
+from sogno_cane.ui.print_panel import PrintPanel
 from sogno_cane.ui.projection import (
     ProjectionControls,
     ProjectionSettings,
@@ -102,7 +103,12 @@ class MainWindow(QMainWindow):
         self._tabs.addTab(self._build_mapping(), "MAPPATURA")
         self._archive_panel = ArchivePanel(self._archive)
         self._tabs.addTab(self._archive_panel, "ARCHIVIO")
+        self._print_panel = PrintPanel(self._archive, self._settings)
+        self._tabs.addTab(self._print_panel, "STAMPA 3D")
         outer.addWidget(self._tabs, 1)
+        self._print_panel.status.connect(
+            lambda text: self.statusBar().showMessage(text, 8000))
+        self._archive_panel.make_model.connect(self._make_model)
 
         # Wire archive <-> devices.
         self._human.recording_saved.connect(
@@ -655,6 +661,13 @@ class MainWindow(QMainWindow):
     def _on_tab_changed(self, idx: int) -> None:
         if self._tabs.tabText(idx) == "ARCHIVIO":
             self._archive_panel.refresh()
+        elif self._tabs.tabText(idx) == "STAMPA 3D":
+            self._print_panel.refresh_archive()
+
+    def _make_model(self, rec_id: str) -> None:
+        """ARCHIVIO → MODELLO 3D: the recording in the STAMPA 3D tab."""
+        self._tabs.setCurrentWidget(self._print_panel)
+        self._print_panel.show_recording(rec_id)
 
     # ------------------------------------------------------------------ #
     # Online updates                                                     #
@@ -1201,6 +1214,7 @@ class MainWindow(QMainWindow):
                            self._landscape.style.to_dict())
         self._settings.set("projection", "settings",
                            self._projection_settings.to_dict())
+        self._print_panel.save_state()
         self._settings.save()
 
     def closeEvent(self, event) -> None:  # noqa: N802 - Qt name

@@ -27,9 +27,9 @@ def test_main_window_builds(app, tmp_path, monkeypatch):
     apply_theme(app)
     win = MainWindow(archive=Archive(root=str(tmp_path / "rec")))
     win.show()
-    assert win._tabs.count() == 3
-    assert {win._tabs.tabText(i) for i in range(3)} == {
-        "STUDIO", "MAPPATURA", "ARCHIVIO",
+    assert win._tabs.count() == 4
+    assert {win._tabs.tabText(i) for i in range(4)} == {
+        "STUDIO", "MAPPATURA", "ARCHIVIO", "STAMPA 3D",
     }
     win.close()
 

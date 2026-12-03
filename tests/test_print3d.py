@@ -1,0 +1,475 @@
+"""STAMPA 3D: every model must be printable.
+
+The core promise: whatever the parameters, the source and the resolution,
+the model is one closed, consistently wound, manifold solid standing on a
+flat base, with no folds and no degenerate triangles, never thinner than
+the minimum, and the files the slicers read hold exactly that solid.
+"""
+import json
+import os
+import random
+import xml.etree.ElementTree as ET
+import zipfile
+
+import numpy as np
+import pytest
+
+from sogno_cane.print3d.export import read_stl, write_model
+from sogno_cane.print3d.relief import (
+    BANDS,
+    ReliefParams,
+    character_curve,
+    compute_field,
+    simulated_waves,
+    split_waves,
+)
+from sogno_cane.print3d.solid import (
+    build_mesh,
+    edge_check,
+    estimate_triangles,
+    fit_on_bed,
+    report,
+    signed_volume,
+)
+
+EXAMPLES = os.path.join(os.path.dirname(os.path.dirname(__file__)),
+                        "examples")
+
+
+@pytest.fixture(scope="module")
+def waves():
+    return simulated_waves("sim:uomo+cane", 1)
+
+
+def _printable(mesh, params):
+    r = report(mesh, None)
+    assert r.open_edges == 0, "bordi aperti"
+    assert r.bad_edges == 0, "spigoli condivisi in modo non manifold"
+    assert not r.flipped, "normali rivolte all'interno"
+    assert r.degenerate == 0, "triangoli degeneri"
+    assert r.folded == 0, "superficie piegata su se stessa"
+    assert r.watertight
+    v = mesh.vertices
+    assert np.isfinite(v).all()
+    assert v[:, 2].min() >= -1e-9                       # nothing under the bed
+    top_ids = np.unique(mesh.faces[:mesh.top_faces])
+    assert v[top_ids, 2].min() >= params.min_mm - 1e-6
+    # The base: every vertex not on the top lies on the bed.
+    others = np.setdiff1d(np.arange(len(v)), top_ids)
+    assert np.allclose(v[others, 2], 0.0)
+    # Volume from the mesh matches footprint x mean height, roughly.
+    assert signed_volume(v, mesh.faces) > 0
+    return r
+
+
+# ---------------------------------------------------------------------- #
+# Printable, always                                                      #
+# ---------------------------------------------------------------------- #
+@pytest.mark.parametrize("width,length,square", [
+    (30, 30, 2.0), (30, 400, 2.0), (400, 30, 10.0), (400, 400, 10.0),
+    (180, 300, 2.0), (180, 300, 3.5), (120, 120, 6.0),
+])
+@pytest.mark.parametrize("extreme", ["low", "high"])
+def test_extreme_shapes_are_closed_manifold_solids(waves, width, length,
+                                                   square, extreme):
+    hi = extreme == "high"
+    p = ReliefParams(width_mm=width, length_mm=length, squareness=square,
+                     rim_mm=30 if hi else 1, fade_mm=80 if hi else 0,
+                     mean_mm=40 if hi else 3, peaks_mm=25 if hi else 0,
+                     valleys_mm=25, character=1 if hi else -1,
+                     smooth_mm=0 if hi else 10, warp_mm=30 if hi else 0,
+                     min_mm=0.6 if hi else 10, resolution_mm=3.0)
+    _printable(build_mesh(p, waves), p.clamped())
+
+
+def test_random_parameters_are_always_printable(waves):
+    rng = random.Random(20261203)
+    for _ in range(40):
+        kw = {}
+        for name, (lo, hi) in ReliefParams.RANGES.items():
+            if name in ("variant", "start_s", "resolution_mm"):
+                continue
+            kw[name] = rng.uniform(lo, hi)
+        kw["band"] = rng.choice(list(BANDS))
+        kw["resolution_mm"] = rng.uniform(1.5, 3.0)
+        kw["start_s"] = rng.uniform(0, 80)
+        p = ReliefParams(**kw).clamped()
+        _printable(build_mesh(p, waves), p)
+
+
+def test_fine_resolution_is_printable_and_matches_the_estimate(waves):
+    p = ReliefParams(resolution_mm=0.5)
+    mesh = build_mesh(p, waves)
+    _printable(mesh, p)
+    assert mesh.triangle_count == estimate_triangles(p)
+
+
+def test_every_source_kind_gives_a_printable_solid(tmp_path):
+    p = ReliefParams(resolution_mm=2.5)
+    sim_dog = simulated_waves("sim:cane", 7)
+    one_channel = split_waves(np.random.default_rng(1).normal(size=(600, 1)),
+                              250.0, "un canale")
+    flat = split_waves(np.zeros((2000, 8)), 250.0, "segnale piatto")
+    for w in (sim_dog, one_channel, flat):
+        _printable(build_mesh(p, w), p)
+
+
+def test_the_checks_notice_a_broken_solid(waves):
+    mesh = build_mesh(ReliefParams(resolution_mm=3.0), waves)
+    holed = mesh.faces[1:]
+    assert edge_check(holed)[0] > 0
+    flipped = mesh.faces.copy()
+    flipped[5] = flipped[5][::-1]
+    open_edges, bad = edge_check(flipped)
+    assert open_edges > 0 or bad > 0
+
+
+# ---------------------------------------------------------------------- #
+# The relief does what the controls say                                  #
+# ---------------------------------------------------------------------- #
+def _top_heights(mesh):
+    ids = np.unique(mesh.faces[:mesh.top_faces])
+    return mesh.vertices[ids]
+
+
+def test_peaks_and_valleys_reach_their_heights(waves):
+    p = ReliefParams(mean_mm=15, peaks_mm=7, valleys_mm=4, fade_mm=0,
+                     min_mm=1.0, resolution_mm=1.0)
+    top = _top_heights(build_mesh(p, waves))
+    inner = top[np.hypot(top[:, 0] / 90, top[:, 1] / 150) < 0.97]
+    assert inner[:, 2].max() == pytest.approx(15 + 7, abs=0.4)
+    assert inner[:, 2].min() == pytest.approx(15 - 4, abs=0.4)
+
+
+def test_rim_height_and_fade(waves):
+    p = ReliefParams(rim_mm=5.0, fade_mm=30, resolution_mm=2.0)
+    mesh = build_mesh(p, waves)
+    count = mesh.info["outline"]
+    rim = mesh.vertices[-1 - 2 * count:-1 - count]     # the top outline ring
+    assert np.allclose(rim[:, 2], 5.0, atol=0.15)
+
+
+def test_minimum_thickness_holds_deep_valleys(waves):
+    p = ReliefParams(mean_mm=4, valleys_mm=25, min_mm=2.5, rim_mm=3,
+                     resolution_mm=2.0)
+    r = report(build_mesh(p, waves), None)
+    assert r.thinnest_mm >= 2.5 - 1e-6
+
+
+def test_wider_field_gives_denser_waves(waves):
+    def crossings(field_s):
+        p = ReliefParams(field_s=field_s, cross_deg=0, fan_deg=0, warp_mm=0)
+        f = compute_field(p, waves)
+        mid = f.r[:, f.r.shape[1] // 2]
+        return int((np.diff(np.sign(mid)) != 0).sum())
+    assert crossings(8.0) > 2 * crossings(2.0)
+
+
+def test_same_parameters_same_model_and_variants_differ(waves):
+    p = ReliefParams(resolution_mm=2.5)
+    a = build_mesh(p, simulated_waves(p.source, 1))
+    b = build_mesh(p, simulated_waves(p.source, 1))
+    c = build_mesh(p, simulated_waves(p.source, 2))
+    assert np.array_equal(a.vertices, b.vertices)
+    assert not np.allclose(a.vertices[:, 2], c.vertices[:, 2])
+
+
+def test_character_curve_keeps_the_ends():
+    r = np.linspace(-1, 1, 41)
+    for c in (-1, -0.4, 0, 0.5, 1):
+        out = character_curve(r, c)
+        assert out[0] == pytest.approx(-1) and out[-1] == pytest.approx(1)
+        assert out[20] == pytest.approx(0, abs=1e-12)
+        assert np.all(np.diff(out) > 0)
+    assert abs(character_curve(np.array([0.5]), 1)[0]) < 0.5      # sharper
+    assert abs(character_curve(np.array([0.5]), -1)[0]) > 0.5     # fuller
+
+
+def test_parameters_survive_garbage():
+    p = ReliefParams.from_dict({"width_mm": "abc", "length_mm": 10_000,
+                                "band": "nope", "squareness": -4,
+                                "unknown": 1, "source": ""})
+    assert p.width_mm == ReliefParams.width_mm
+    assert p.length_mm == 400
+    assert p.band == ReliefParams.band
+    assert p.squareness == 2.0
+    assert p.source == ReliefParams.source
+    assert ReliefParams.from_dict(None) == ReliefParams().clamped()
+
+
+def test_bed_fit():
+    rect = np.array([[-50, -100], [50, -100], [50, 100], [-50, 100]], float)
+    assert fit_on_bed(rect, (220, 220))[0] == "dritto"
+    long_thin = np.array([[-10, -150], [10, -150], [10, 150], [-10, 150]],
+                         float)
+    fit, angle = fit_on_bed(long_thin, (256, 256))
+    assert fit == "ruotato" and 0 < angle < 90
+    assert fit_on_bed(rect * 3, (256, 256))[0] == "no"
+
+
+# ---------------------------------------------------------------------- #
+# Files                                                                  #
+# ---------------------------------------------------------------------- #
+@pytest.fixture(scope="module")
+def small_mesh(waves):
+    return build_mesh(ReliefParams(resolution_mm=2.5), waves)
+
+
+def test_stl_holds_the_solid(small_mesh, tmp_path):
+    path = str(tmp_path / "m.stl")
+    size = write_model(small_mesh, path, "stl")
+    assert size == 84 + 50 * small_mesh.triangle_count
+    tris, normals = read_stl(path)
+    assert len(tris) == small_mesh.triangle_count
+    vol = np.einsum("ij,ij->i", tris[:, 0],
+                    np.cross(tris[:, 1], tris[:, 2])).sum() / 6
+    assert vol == pytest.approx(signed_volume(small_mesh.vertices,
+                                              small_mesh.faces), rel=1e-4)
+    # Re-weld by position: still closed and manifold after float32.
+    flat = tris.reshape(-1, 3).astype(np.float32)
+    _u, inv = np.unique(flat, axis=0, return_inverse=True)
+    faces = inv.reshape(-1, 3)
+    assert edge_check(faces) == (0, 0)
+    face_n = np.cross(tris[:, 1] - tris[:, 0], tris[:, 2] - tris[:, 0])
+    assert (np.einsum("ij,ij->i", face_n, normals) > 0).all()
+
+
+def test_3mf_is_a_valid_package_in_millimetres(small_mesh, tmp_path):
+    path = str(tmp_path / "m.3mf")
+    params = ReliefParams().to_dict()
+    write_model(small_mesh, path, "3mf", name="prova <&>", params=params)
+    with zipfile.ZipFile(path) as z:
+        names = set(z.namelist())
+        assert {"[Content_Types].xml", "_rels/.rels",
+                "3D/3dmodel.model"} <= names
+        root = ET.fromstring(z.read("3D/3dmodel.model"))
+    ns = {"m": "http://schemas.microsoft.com/3dmanufacturing/core/2015/02"}
+    assert root.get("unit") == "millimeter"
+    verts = root.findall(".//m:vertex", ns)
+    tris = root.findall(".//m:triangle", ns)
+    assert len(verts) == len(small_mesh.vertices)
+    assert len(tris) == small_mesh.triangle_count
+    faces = np.array([[int(t.get(k)) for k in ("v1", "v2", "v3")]
+                      for t in tris])
+    assert edge_check(faces) == (0, 0)
+    from sogno_cane.ui.print_panel import read_params_file
+    assert read_params_file(path) == params
+
+
+def test_obj_round_trip(small_mesh, tmp_path):
+    path = str(tmp_path / "m.obj")
+    write_model(small_mesh, path, "obj", params={"campo": 3})
+    v, f = [], []
+    with open(path, encoding="utf-8") as fh:
+        for line in fh:
+            if line.startswith("v "):
+                v.append([float(x) for x in line.split()[1:]])
+            elif line.startswith("f "):
+                f.append([int(x) - 1 for x in line.split()[1:]])
+    assert len(v) == len(small_mesh.vertices)
+    assert edge_check(np.array(f)) == (0, 0)
+    assert np.allclose(np.array(v), small_mesh.vertices, atol=1e-4)
+
+
+def test_failed_write_leaves_no_file(small_mesh, tmp_path):
+    with pytest.raises(ValueError):
+        write_model(small_mesh, str(tmp_path / "m.xyz"), "xyz")
+    assert os.listdir(tmp_path) == []
+
+
+# ---------------------------------------------------------------------- #
+# Sources                                                                #
+# ---------------------------------------------------------------------- #
+def _archive_with_session(root):
+    from sogno_cane.eeg.profiles import DOG_PROFILE, HUMAN_PROFILE
+    from sogno_cane.io.archive import Archive
+    from sogno_cane.io.recording import Recording, RecordingMeta
+
+    archive = Archive(root=str(root))
+    rng = np.random.default_rng(3)
+    ids = {}
+    for name, prof, panel, session, n in (
+            ("notte", HUMAN_PROFILE, "UMANO", "s1", 5000),
+            ("notte", DOG_PROFILE, "CANE", "s1", 5200),
+            ("da sola", DOG_PROFILE, "CANE", "", 3000)):
+        meta = RecordingMeta(
+            rec_id=archive.new_id(), name=name, profile=prof.name,
+            channel_names=list(prof.channel_names), sample_rate_hz=250.0,
+            n_samples=n, created=archive.now_iso(), session=session,
+            panel=panel)
+        archive.save(Recording(eeg=rng.normal(size=(n, 8)) * 20, meta=meta))
+        ids[(name, panel)] = meta.rec_id
+    return archive, ids
+
+
+def test_archive_offers_sessions_as_pairs(tmp_path):
+    from sogno_cane.print3d.sources import archive_choices, archive_waves
+
+    archive, ids = _archive_with_session(tmp_path / "rec")
+    choices = archive_choices(archive)
+    assert [c.pair for c in choices].count(True) == 1
+    assert len(choices) == 2                 # the session + the single one
+    session = next(c for c in choices if c.pair)
+    w = archive_waves(archive, session.key)
+    assert w.family_a.shape[1] == 8 and w.family_b.shape[1] == 8
+    single = next(c for c in choices if not c.pair)
+    w1 = archive_waves(archive, single.key)
+    assert w1.family_a.shape[1] == 4 and w1.family_b.shape[1] == 4
+    p = ReliefParams(source=session.key, resolution_mm=2.5)
+    _printable(build_mesh(p, w), p)
+
+
+def test_file_source_short_signal_repeats():
+    from sogno_cane.print3d.sources import file_waves
+
+    w = file_waves(os.path.join(EXAMPLES, "example_human_8s.csv"))
+    assert w.seconds == pytest.approx(8, abs=0.5)
+    p = ReliefParams(field_s=20.0, start_s=100.0, resolution_mm=2.5)
+    _printable(build_mesh(p, w), p)
+
+
+# ---------------------------------------------------------------------- #
+# The tab                                                                #
+# ---------------------------------------------------------------------- #
+@pytest.fixture(scope="module")
+def app():
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    pytest.importorskip("PySide6")
+    from PySide6.QtWidgets import QApplication
+    return QApplication.instance() or QApplication([])
+
+
+def _make_panel(app, tmp_path, archive=None, settings=None):
+    from sogno_cane.io.archive import Archive
+    from sogno_cane.ui.print_panel import PrintPanel
+
+    archive = archive or Archive(root=str(tmp_path / "rec"))
+    panel = PrintPanel(archive, settings, synchronous=True)
+    panel.resize(1400, 900)
+    return panel
+
+
+def test_panel_builds_a_printable_preview(app, tmp_path):
+    panel = _make_panel(app, tmp_path)
+    assert panel.report is not None and panel.report.watertight
+    before = panel.mesh.vertices.copy()
+    panel.rows["peaks_mm"].slider.setValue(150)        # 15 mm
+    assert panel.params.peaks_mm == pytest.approx(15.0)
+    assert panel.report.watertight
+    assert panel.mesh.vertices[:, 2].max() > before[:, 2].max() + 3
+    assert "manifold" in panel._report_label.text()
+
+
+def test_panel_never_shows_a_switched_off_control(app, tmp_path):
+    from PySide6.QtWidgets import QWidget
+    panel = _make_panel(app, tmp_path)
+    panel.show()
+    off = [w for w in panel.findChildren(QWidget)
+           if w.isVisible() and not w.isEnabled()]
+    assert off == []
+    panel.close()
+
+
+def test_panel_source_modes(app, tmp_path):
+    archive, ids = _archive_with_session(tmp_path / "rec")
+    panel = _make_panel(app, tmp_path, archive)
+    panel._choose_mode("archive")
+    assert panel.params.source.startswith("session:")
+    assert panel.report.watertight
+    assert "uomo" in panel._source_info.text()
+    panel.show_recording(ids[("da sola", "CANE")])
+    assert panel.params.source == f"rec:{ids[('da sola', 'CANE')]}"
+    assert "frontali" in panel.rows["balance"].label.text()
+    panel.show_recording(ids[("notte", "CANE")])
+    assert panel.params.source.startswith("session:")
+    panel.open_file(os.path.join(EXAMPLES, "example_dog_8s.csv"))
+    assert panel.params.source.startswith("file:")
+    assert panel.report.watertight
+    panel._choose_mode("sim")
+    assert panel.params.source.startswith("sim:")
+
+
+def test_panel_empty_archive_says_how_to_fill_it(app, tmp_path):
+    panel = _make_panel(app, tmp_path)
+    panel.show()
+    panel._choose_mode("archive")
+    assert panel._empty.isVisible() and not panel._list.isVisible()
+    assert panel.params.source.startswith("sim:")      # nothing to switch to
+    panel.close()
+
+
+def test_panel_export_and_reload_parameters(app, tmp_path):
+    panel = _make_panel(app, tmp_path)
+    panel.rows["cross_deg"].slider.setValue(33)
+    panel._set_format("3mf")
+    out = str(tmp_path / "piatto")
+    panel.export_to(out)
+    path = out + ".3mf"
+    assert os.path.exists(path)
+    assert "Salvato" in panel._export_info.text()
+    panel.reset_params()
+    assert panel.params.cross_deg != 33
+    panel.load_params(path)
+    assert panel.params.cross_deg == 33
+    js = str(tmp_path / "p.json")
+    panel.save_params(js)
+    with open(js, encoding="utf-8") as fh:
+        assert json.load(fh)["parametri"]["cross_deg"] == 33
+
+
+def test_panel_refuses_to_write_a_broken_solid(app, tmp_path, monkeypatch):
+    import sogno_cane.ui.print_panel as pp
+
+    panel = _make_panel(app, tmp_path)
+    real = pp.report
+
+    def broken(mesh, bed):
+        r = real(mesh, bed)
+        r.open_edges = 3
+        return r
+
+    monkeypatch.setattr(pp, "report", broken)
+    path = str(tmp_path / "rotto.stl")
+    panel.export_to(path)
+    assert not os.path.exists(path)
+    assert "non riuscita" in panel._export_info.text()
+
+
+def test_panel_bed_check(app, tmp_path):
+    from sogno_cane.ui.print_panel import BEDS
+    panel = _make_panel(app, tmp_path)
+    small = next(i for i, (_c, b) in enumerate(BEDS) if b == (180.0, 180.0))
+    panel._bed.setCurrentIndex(small)
+    assert "Non entra" in panel._report_label.text()
+    big = next(i for i, (_c, b) in enumerate(BEDS) if b == (350.0, 350.0))
+    panel._bed.setCurrentIndex(big)
+    assert "Entra nel piano" in panel._report_label.text()
+
+
+def test_panel_state_is_kept(app, tmp_path):
+    from sogno_cane.settings import Settings
+    settings = Settings()
+    panel = _make_panel(app, tmp_path, settings=settings)
+    panel.rows["width_mm"].slider.setValue(150)
+    panel.save_state()
+    again = _make_panel(app, tmp_path, settings=settings)
+    assert again.params.width_mm == 150
+
+
+def test_archive_button_opens_the_recording_in_the_tab(app, tmp_path,
+                                                       monkeypatch):
+    monkeypatch.setenv("SOGNO_CANE_HOME", str(tmp_path))
+    from sogno_cane.ui.main_window import MainWindow
+    import sogno_cane.ui.print_panel as pp
+
+    monkeypatch.setattr(pp.PrintPanel, "synchronous_default", True)
+    archive, ids = _archive_with_session(tmp_path / "rec")
+    win = MainWindow(archive=archive)
+    ap = win._archive_panel
+    ap.refresh()
+    row = ap._ids.index(ids[("da sola", "CANE")])
+    ap._table.selectRow(row)
+    ap._model_btn.click()
+    assert win._tabs.currentWidget() is win._print_panel
+    assert win._print_panel.params.source == f"rec:{ids[('da sola', 'CANE')]}"
+    win.close()

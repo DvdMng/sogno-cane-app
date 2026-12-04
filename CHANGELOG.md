@@ -1,5 +1,60 @@
 # Changelog
 
+## 0.10.3 — STAMPA 3D: contorni rettangolari e poligonali, profili del bordo, posizione delle onde
+
+- **Forma (passo FORMA).** Oltre all'ellisse, due nuovi tipi di contorno:
+  - **rettangolo** con raggio degli angoli in millimetri, fino al profilo a
+    pista;
+  - **poligono regolare** da 3 a 12 lati, adattato a larghezza e
+    lunghezza, con angoli raccordati.
+  Ogni contorno si può **rastremare** verso un'estremità: l'ellisse
+  diventa un ovoide, il rettangolo un trapezio. Sulla pianta ci sono
+  maniglie per larghezza, lunghezza, angoli e rastremazione. Nuovi
+  formati pronti: ovoide, rettangolo, A4, trapezio, esagono. Le misure
+  del modello restano quelle impostate. Il raggio degli angoli si ferma
+  dove un lato scomparirebbe, quindi il valore mostrato è sempre quello
+  realizzato.
+- **Bordo (passo BORDO).** Il profilo dello spigolo superiore si sceglie
+  fra quattro opzioni:
+  - spigolo vivo;
+  - raccordo circolare;
+  - raccordo ellittico, con larghezza e altezza indipendenti;
+  - bisello.
+  Nella sezione 1:1 il profilo ha due maniglie, una per la larghezza e una
+  per l'altezza. Si aggiungono la **cornice piana**, una fascia lungo il
+  contorno che resta allo spessore del bordo, e il **bisello di base**
+  (prima «smusso alla base»).
+- **Onde (passo ONDE).** Il quadrante mostra la lastra in scala con il
+  suo rilievo; i fronti di ciascuna famiglia sono alla distanza reale
+  delle creste. Le regolazioni nuove sono:
+  - **posizione di ciascuna famiglia** lungo la propria direzione, dalla
+    maniglia a rombo (un doppio clic la riporta al centro);
+  - apertura del ventaglio, da una maniglia propria;
+  - angoli a gradi interi, oppure a passi di 15° tenendo premuto Maiusc;
+  - regolazione fine con la rotella;
+  - cursori esatti per direzione media, angolo di incrocio e posizioni;
+  - pulsante RIPORTA AL CENTRO.
+- **Terminologia** rivista in tutta la scheda:
+  - campo → finestra temporale;
+  - equilibrio → bilanciamento;
+  - irregolarità → curvatura delle onde;
+  - cime → creste;
+  - creste piene/aguzze → ampie/acute;
+  - raccordo al bordo → transizione al bordo;
+  - arrotondamento → raccordo;
+  - smusso → bisello.
+- I parametri salvati con le versioni precedenti si caricano identici
+  (contorno ellittico, raccordo circolare, nessuna cornice, onde al
+  centro).
+- Invariato: ogni modello è un solido chiuso e manifold, senza pieghe e
+  mai più sottile dello spessore minimo. Le nuove forme sono state
+  provate su 3000 contorni casuali e 300 modelli completi casuali. Dove
+  il contorno piega bruscamente, ogni anello della maglia ha un punto
+  sull'angolo; lungo il profilo del bordo gli anelli sono copie in scala
+  del contorno, punto per punto.
+
+Test: +24, **419 totali**.
+
 ## 0.10.2 — STAMPA 3D: bordo arrotondato, smusso alla base, suddivisione della superficie
 
 - **Nuovo passo BORDO**, fra FORMA e STAMPA, con il bordo della lastra in

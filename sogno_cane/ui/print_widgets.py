@@ -1,15 +1,16 @@
 """Controls of the STAMPA 3D tab that are handled by dragging.
 
-* ``DirectionDial``: the two families of waves as two directions on a
-  dial, over the plate's outline; drag a family's handle to turn it (the
-  angle between the families changes), drag elsewhere to turn both.
+* ``DirectionDial``: the two families of waves on the plate, to scale,
+  with their fronts at the crests' spacing: turn a family by the ends of
+  its line, move its crests along it by the diamond, open the fan, turn
+  both by dragging elsewhere.
 * ``SectionProfile``: the model cut along its length, with the levels
-  that shape it (cime, quota media, valli, spessore minimo, bordo) and the
+  that shape it (creste, quota media, valli, spessore minimo, bordo) and the
   width of the fade at the edge, each with a handle.
 * ``EdgeDetail``: the plate's edge at true proportions, with handles
-  for the rounded top edge and the chamfer at the foot.
+  for the top edge's profile (width, height) and the bevel at the foot.
 * ``PlanView``: the plate seen from above on the printer's bed, with
-  handles for width, length and the outline (ellipse → rectangle).
+  handles for width, length, corners and taper.
 * ``SignalTimeline``: the whole signal and the stretch of it that draws
   the model; drag the stretch to move it, its right edge to widen it.
 * ``PresetStrip``: starting points, each with a picture of its relief.
@@ -29,6 +30,7 @@ from PySide6.QtGui import (
     QBrush,
     QColor,
     QFont,
+    QGuiApplication,
     QImage,
     QPainter,
     QPainterPath,
@@ -158,9 +160,24 @@ class _Draggable(QWidget):
 # Directions                                                             #
 # ---------------------------------------------------------------------- #
 class DirectionDial(_Draggable):
-    """direction_deg and cross_deg (and the fan, shown) as two families of
-    wave fronts over the plate. Angles from the width axis (x),
-    counter-clockwise; the plate's length is vertical."""
+    """How the two families of waves lie on the plate.
+
+    The plate is drawn to scale with its relief; each family is a line
+    through it (its direction of travel) with its wave fronts at the real
+    spacing of its crests. Handles:
+
+    * the squares at the ends of a family's line turn that family (the
+      angle between the families changes);
+    * the diamond on a family's line moves that family's crests along its
+      direction (where they fall on the plate); a double click puts it
+      back in the middle;
+    * the small circle on the edge of the cyan fan opens or closes the fan;
+    * a drag anywhere else turns both families together.
+
+    Angles go by whole degrees, by 15° with Shift held; the mouse wheel
+    over a handle moves it by one degree (or millimetre), by five with
+    Shift. Angles from the width axis (x), counter-clockwise; the plate's
+    length is vertical."""
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -170,29 +187,50 @@ class DirectionDial(_Draggable):
         self.width_mm = 180.0
         self.length_mm = 300.0
         self.squareness = 2.0
+        self.shape: np.ndarray | None = None      # outline points, mm
+        self.shifts = [0.0, 0.0]
+        self.spacing = 0.0                        # crest spacing, mm
+        self.image: QImage | None = None
         self.names = ("uomo", "cane")
         self._rotate_from = 0.0
-        self.setMinimumSize(220, 220)
+        self._shift_from = (0.0, 0.0)
+        self.setMinimumSize(260, 300)
         self.setSizePolicy(QSizePolicy.Policy.Expanding,
                            QSizePolicy.Policy.Fixed)
-        self.setFixedHeight(236)
+        self.setFixedHeight(318)
 
     def sizeHint(self) -> QSize:  # noqa: N802 - Qt name
-        return QSize(260, 236)
+        return QSize(300, 318)
 
     def set_values(self, direction: float, cross: float, fan: float,
                    width: float, length: float, squareness: float,
-                   names: tuple[str, str]) -> None:
+                   names: tuple[str, str], shape: np.ndarray | None = None,
+                   shifts: tuple[float, float] = (0.0, 0.0),
+                   spacing: float = 0.0) -> None:
         self.direction, self.cross, self.fan = direction, cross, fan
         self.width_mm, self.length_mm = width, length
         self.squareness = squareness
         self.names = names
+        self.shape = shape
+        self.shifts = [float(shifts[0]), float(shifts[1])]
+        self.spacing = float(spacing)
         self.update()
 
+    def set_image(self, image: QImage | None) -> None:
+        self.image = image
+        self.update()
+
+    # Geometry.
     def _geometry(self):
-        side = min(self.width(), self.height()) - 30
-        c = QPointF(self.width() / 2.0, self.height() / 2.0)
+        side = min(self.width(), self.height() - 22) - 34
+        c = QPointF(self.width() / 2.0, (self.height() - 22) / 2.0 + 2)
         return c, side / 2.0
+
+    def _scale(self) -> float:
+        """Pixels per mm of the plate inside the ring."""
+        _c, r = self._geometry()
+        half = math.hypot(self.width_mm, self.length_mm) / 2.0
+        return 0.9 * r / max(half, 1.0)
 
     def family_angles(self) -> tuple[float, float]:
         return (self.direction + self.cross / 2.0,
@@ -204,11 +242,34 @@ class DirectionDial(_Draggable):
         return QPointF(c.x() + radius * math.cos(a),
                        c.y() - radius * math.sin(a))
 
+    def _mm(self, x: float, y: float) -> QPointF:
+        c, _r = self._geometry()
+        k = self._scale()
+        return QPointF(c.x() + x * k, c.y() - y * k)
+
+    def _base(self, index: int) -> float:
+        """Where a family's position handle sits at zero, mm along its
+        line: the two apart, on opposite sides of the centre."""
+        _c, r = self._geometry()
+        return (0.3 if index == 0 else -0.3) * r / self._scale()
+
+    def _shift_point(self, index: int) -> QPointF:
+        ang = math.radians(self.family_angles()[index])
+        d = self.shifts[index] + self._base(index)
+        return self._mm(d * math.cos(ang), d * math.sin(ang))
+
     def handles(self) -> dict[str, QPointF]:
         _c, r = self._geometry()
         a, b = self.family_angles()
         return {"a": self._point(a, r), "a2": self._point(a + 180, r),
-                "b": self._point(b, r), "b2": self._point(b + 180, r)}
+                "b": self._point(b, r), "b2": self._point(b + 180, r),
+                "sa": self._shift_point(0), "sb": self._shift_point(1),
+                "fan": self._point(a + self.fan / 2.0, r * 0.84)}
+
+    def _cursor_for(self, name):
+        if name in ("sa", "sb"):
+            return Qt.CursorShape.SizeAllCursor
+        return super()._cursor_for(name)
 
     def _mouse_angle(self, pos: QPointF) -> float:
         c, _r = self._geometry()
@@ -217,101 +278,233 @@ class DirectionDial(_Draggable):
     def free_drag(self) -> str | None:
         return "turn"
 
+    @staticmethod
+    def _snap(angle: float) -> float:
+        coarse = bool(QGuiApplication.keyboardModifiers()
+                      & Qt.KeyboardModifier.ShiftModifier)
+        step = 15.0 if coarse else 1.0
+        return round(angle / step) * step
+
+    def _set_families(self, a: float, b: float) -> None:
+        """Both families' angles (lines: modulo 180°) to direction and
+        crossing angle, reported."""
+        diff = ((a - b + 90.0) % 180.0) - 90.0           # (-90, 90]
+        if diff < 0:
+            a, b, diff = b, a, -diff
+        cross = round(min(90.0, max(0.0, diff)), 1)
+        direction = round(((b + cross / 2.0) % 180.0), 1)
+        # Locals: the first report may set the dial again from outside.
+        self.cross, self.direction = cross, direction
+        self.changed.emit("cross_deg", cross)
+        self.changed.emit("direction_deg", direction)
+
     def drag(self, name: str, pos: QPointF, start: bool) -> None:
         ang = self._mouse_angle(pos)
         if name == "turn":
             if start:
                 self._rotate_from = ang - self.direction
                 return
-            d = (ang - self._rotate_from) % 180.0
+            d = self._snap((ang - self._rotate_from) % 180.0) % 180.0
             self.direction = round(d, 1)
             self.changed.emit("direction_deg", self.direction)
             return
+        if name in ("sa", "sb"):
+            i = 0 if name == "sa" else 1
+            c, _r = self._geometry()
+            th = math.radians(self.family_angles()[i])
+            k = self._scale()
+            along = ((pos.x() - c.x()) * math.cos(th)
+                     - (pos.y() - c.y()) * math.sin(th)) / k - self._base(i)
+            value = round(min(150.0, max(-150.0, along)) * 2.0) / 2.0
+            self.shifts[i] = value
+            self.changed.emit("shift_a_mm" if i == 0 else "shift_b_mm",
+                              value)
+            return
         a, b = self.family_angles()
-        moving_a = name.startswith("a")
-        fixed = b if moving_a else a
-        diff = ((ang - fixed + 90.0) % 180.0) - 90.0     # (-90, 90]
-        if not moving_a:
-            diff = -diff
-        cross = min(90.0, max(0.0, diff))
-        if moving_a:
-            new_a, new_b = fixed + cross, fixed
+        if name == "fan":
+            diff = abs(((ang - a + 90.0) % 180.0) - 90.0)
+            value = float(min(30.0, max(0.0, round(2.0 * diff))))
+            self.fan = value
+            self.changed.emit("fan_deg", value)
+            return
+        ang = self._snap(ang)
+        if name.startswith("a"):
+            self._set_families(ang, b)
         else:
-            new_a, new_b = fixed, fixed - cross
-        # Locals: the first report may set the dial again from outside.
-        cross = round(cross, 1)
-        direction = round(((new_a + new_b) / 2.0) % 180.0, 1)
-        self.cross, self.direction = cross, direction
-        self.changed.emit("cross_deg", cross)
-        self.changed.emit("direction_deg", direction)
+            self._set_families(a, ang)
+
+    def mouseDoubleClickEvent(self, event) -> None:  # noqa: N802 - Qt name
+        name = self._nearest(event.position())
+        if name in ("sa", "sb"):
+            i = 0 if name == "sa" else 1
+            self.shifts[i] = 0.0
+            self.changed.emit("shift_a_mm" if i == 0 else "shift_b_mm", 0.0)
+            self.finished.emit()
+            self.update()
+
+    def wheelEvent(self, event) -> None:  # noqa: N802 - Qt name
+        notches = event.angleDelta().y() / 120.0
+        if not notches:
+            return
+        big = bool(event.modifiers() & Qt.KeyboardModifier.ShiftModifier)
+        step = (5.0 if big else 1.0) * (1 if notches > 0 else -1)
+        name = self._nearest(event.position()) or "turn"
+        a, b = self.family_angles()
+        if name == "turn":
+            self.direction = round((self.direction + step) % 180.0, 1)
+            self.changed.emit("direction_deg", self.direction)
+        elif name in ("sa", "sb"):
+            i = 0 if name == "sa" else 1
+            value = min(150.0, max(-150.0, self.shifts[i] + step))
+            self.shifts[i] = value
+            self.changed.emit("shift_a_mm" if i == 0 else "shift_b_mm",
+                              value)
+        elif name == "fan":
+            self.fan = float(min(30.0, max(0.0, self.fan + step)))
+            self.changed.emit("fan_deg", self.fan)
+        elif name.startswith("a"):
+            self._set_families(a + step, b)
+        else:
+            self._set_families(a, b + step)
+        self.finished.emit()
+        self.update()
+        event.accept()
+
+    # Drawing.
+    def _plate(self) -> QPolygonF:
+        pts = self.shape
+        if pts is None:
+            pts = outline(self.width_mm / 2.0, self.length_mm / 2.0,
+                          self.squareness, 160)
+        return QPolygonF([self._mm(float(x), float(y)) for x, y in pts])
 
     def paintEvent(self, event) -> None:  # noqa: N802 - Qt name
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
         c, r = self._geometry()
-        # Ring and degree ticks.
+        k = self._scale()
+        # Ring and degree ticks, labelled every 45°.
         p.setPen(QPen(_colour(BORDER_DIM), 1.0))
         p.setBrush(Qt.BrushStyle.NoBrush)
         p.drawEllipse(c, r, r)
+        p.setFont(_small_font(self, 7.5))
         for deg in range(0, 360, 15):
             inner = r - (7 if deg % 45 == 0 else 4)
+            p.setPen(QPen(_colour(BORDER_DIM), 1.0))
             p.drawLine(self._point(deg, inner), self._point(deg, r))
-        # The plate, to scale, in the middle.
-        scale = 0.62 * r / max(self.width_mm, self.length_mm) * 2.0
-        pts = outline(self.width_mm / 2.0, self.length_mm / 2.0,
-                      self.squareness, 96)
-        poly = QPolygonF([QPointF(c.x() + x * scale, c.y() - y * scale)
-                          for x, y in pts])
-        p.setPen(QPen(_colour(TEXT_DIM, 0.8), 1.0))
-        p.setBrush(_colour(TEXT, 0.05))
-        p.drawPolygon(poly)
-        # Each family: its fan, its wave fronts (perpendicular to the
-        # travel), its handles at both ends.
+            if deg % 45 == 0 and deg < 180:
+                at = self._point(deg, r - 16)
+                p.setPen(_colour(TEXT_DIM, 0.8))
+                p.drawText(QRectF(at.x() - 16, at.y() - 7, 32, 14),
+                           Qt.AlignmentFlag.AlignCenter, f"{deg}°")
+        # The plate, to scale, with its relief.
+        poly = self._plate()
+        path = QPainterPath()
+        path.addPolygon(poly)
+        path.closeSubpath()
+        if self.image is not None:
+            p.save()
+            p.setClipPath(path)
+            p.setOpacity(0.55)
+            p.drawImage(QRectF(self._mm(-self.width_mm / 2,
+                                        self.length_mm / 2),
+                               self._mm(self.width_mm / 2,
+                                        -self.length_mm / 2)), self.image)
+            p.restore()
+        else:
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(_colour(TEXT, 0.05))
+            p.drawPath(path)
         a, b = self.family_angles()
-        for angle, colour, key, label in ((a, FAMILY_A, "a", self.names[0]),
-                                          (b, FAMILY_B, "b", self.names[1])):
+        hs = self.handles()
+        # Each family: its fan, its fronts at the crests' spacing (clipped
+        # to the plate), its line and handles.
+        for i, (angle, colour, key, label) in enumerate((
+                (a, FAMILY_A, "a", self.names[0]),
+                (b, FAMILY_B, "b", self.names[1]))):
             col = QColor(colour)
+            busy = (self._hot or "").endswith(key) or \
+                (self._grab or "").endswith(key) or \
+                (self._grab or "").startswith(key)
             if self.fan > 0.5:
                 wedge = QPainterPath()
-                wedge.moveTo(c)
                 rect = QRectF(c.x() - r, c.y() - r, 2 * r, 2 * r)
                 for base in (angle, angle + 180):
                     wedge.moveTo(c)
                     wedge.arcTo(rect, base - self.fan / 2.0, self.fan)
                     wedge.closeSubpath()
                 p.setPen(Qt.PenStyle.NoPen)
-                p.setBrush(_colour(colour, 0.10))
+                p.setBrush(_colour(colour, 0.08))
                 p.drawPath(wedge)
             rad = math.radians(angle)
-            ux, uy = math.cos(rad), -math.sin(rad)        # travel, screen
-            vx, vy = -uy, ux                              # along a front
-            p.setPen(QPen(_colour(colour, 0.55), 1.2))
-            for k in range(-3, 4):
-                off = k * r * 0.16
-                half = r * 0.30
-                cx, cy = c.x() + ux * off, c.y() + uy * off
-                p.drawLine(QPointF(cx - vx * half, cy - vy * half),
-                           QPointF(cx + vx * half, cy + vy * half))
+            ux, uy = math.cos(rad), math.sin(rad)          # travel, mm
+            vx, vy = -uy, ux                                # along a front
+            p.save()
+            p.setClipPath(path)
+            half = math.hypot(self.width_mm, self.length_mm) / 2.0
+            gap = self.spacing if self.spacing > 0.5 else half / 4.0
+            gap = max(gap, 5.0 / k)                         # >= 5 px apart
+            d0 = self.shifts[i] + self._base(i)
+            n = int(half / gap) + 1
+            for j in range(-n, n + 1):
+                off = d0 + j * gap
+                if abs(off) > half:
+                    continue
+                # The front through the position handle stands out.
+                strong = j == 0
+                p.setPen(QPen(_colour(colour, (0.95 if strong else 0.38)
+                                      if busy else
+                                      (0.75 if strong else 0.26)),
+                              1.6 if strong else 1.0))
+                cx, cy = ux * off, uy * off
+                p.drawLine(self._mm(cx - vx * half, cy - vy * half),
+                           self._mm(cx + vx * half, cy + vy * half))
+            p.restore()
             p.setPen(QPen(col, 1.6))
             p.drawLine(self._point(angle + 180, r), self._point(angle, r))
             for suffix in ("", "2"):
                 name = key + suffix
-                hot = self._hot in (key, key + "2") or (
-                    self._grab or "").startswith(key)
-                _handle(p, self.handles()[name], col, hot)
+                hot = name in (self._hot, self._grab)
+                _handle(p, hs[name], col, hot)
+            # The position handle: a diamond on the line.
+            sname = "s" + key
+            at = hs[sname]
+            hot = sname in (self._hot, self._grab)
+            diamond = QPolygonF([QPointF(at.x(), at.y() - 7),
+                                 QPointF(at.x() + 7, at.y()),
+                                 QPointF(at.x(), at.y() + 7),
+                                 QPointF(at.x() - 7, at.y())])
+            p.setPen(QPen(col, 1.4))
+            p.setBrush(QBrush(col if hot else QColor(BG_DEEP)))
+            p.drawPolygon(diamond)
             # Label by the handle that points up / right.
-            tip = self._point(angle if math.sin(rad) >= 0 else angle + 180,
-                              r + 2)
+            up = math.sin(rad) >= 0
+            tip = self._point(angle if up else angle + 180, r + 4)
+            shown = angle % 180.0
             p.setFont(_small_font(self, 8.5, True))
             p.setPen(col)
-            p.drawText(QRectF(tip.x() - 60, tip.y() - 22, 120, 16),
-                       Qt.AlignmentFlag.AlignCenter, label)
+            p.drawText(QRectF(tip.x() - 70, tip.y() - 22, 140, 16),
+                       Qt.AlignmentFlag.AlignCenter,
+                       f"{label} {shown:.0f}°")
+        # The fan's handle.
+        fan_at = hs["fan"]
+        hot = "fan" in (self._hot, self._grab)
+        p.setPen(QPen(_colour(FAMILY_A, 0.9), 1.2))
+        p.setBrush(QBrush(QColor(FAMILY_A) if hot else QColor(BG_DEEP)))
+        p.drawEllipse(fan_at, 5.0, 5.0)
+        # The values.
         p.setFont(_small_font(self, 8.0))
         p.setPen(_colour(TEXT_DIM))
-        p.drawText(QRectF(0, self.height() - 16, self.width(), 16),
-                   Qt.AlignmentFlag.AlignCenter,
-                   f"incrocio {self.cross:.0f}° · direzione "
-                   f"{self.direction:.0f}°")
+        text = (f"incrocio {self.cross:.0f}° · direzione media "
+                f"{self.direction:.0f}° · ventaglio {self.fan:.0f}°")
+        if self._grab in ("sa", "sb") or self._hot in ("sa", "sb"):
+            i = 0 if (self._grab or self._hot) == "sa" else 1
+            text = (f"posizione {self.names[i]} "
+                    f"{num(self.shifts[i])} mm lungo la direzione · "
+                    "doppio clic: al centro")
+        p.drawText(QRectF(0, self.height() - 18, self.width(), 16),
+                   Qt.AlignmentFlag.AlignCenter, text)
         p.end()
 
 
@@ -320,7 +513,7 @@ class DirectionDial(_Draggable):
 # ---------------------------------------------------------------------- #
 _LEVELS = (
     # name, caption, colour
-    ("peaks", "cime", ACCENT_CYAN),
+    ("peaks", "creste", ACCENT_CYAN),
     ("mean_mm", "quota media", TEXT),
     ("valleys", "valli", ACCENT_PINK),
     ("min_mm", "minimo", TEXT_DIM),
@@ -342,6 +535,7 @@ class SectionProfile(_Draggable):
         self.min_mm = 2.0
         self.rim_mm = 4.0
         self.fade_mm = 25.0
+        self.border_mm = 0.0
         self.base_chamfer_mm = 0.0
         self._top = 25.0
         self.setMinimumHeight(200)
@@ -399,7 +593,7 @@ class SectionProfile(_Draggable):
                for name, _c, _col in _LEVELS}
         out["rim_mm"] = QPointF(self._x(-self.length_mm / 2.0),
                                 self._y(self.rim_mm))
-        fade_s = -self.length_mm / 2.0 + self.fade_mm
+        fade_s = -self.length_mm / 2.0 + self.border_mm + self.fade_mm
         out["fade_mm"] = QPointF(self._x(fade_s), a.bottom() + 9)
         return out
 
@@ -414,7 +608,7 @@ class SectionProfile(_Draggable):
         if name == "fade_mm":
             a = self._area()
             s = (pos.x() - a.left()) / a.width() * self.length_mm
-            value = round(min(80.0, max(0.0, s)))
+            value = round(min(80.0, max(0.0, s - self.border_mm)))
             self.fade_mm = value
             self.changed.emit("fade_mm", value)
             return
@@ -463,11 +657,14 @@ class SectionProfile(_Draggable):
             p.setPen(QPen(_colour(TEXT, 0.9), 1.2))
             p.setBrush(_colour(TEXT, 0.13))
             p.drawPolygon(poly)
-        # The fade at both ends.
+        # The border and the transition at both ends.
         p.setPen(QPen(_colour(TEXT_DIM, 0.7), 1.0, Qt.PenStyle.DotLine))
         for sign in (-1, 1):
-            xs = self._x(sign * (self.length_mm / 2.0 - self.fade_mm))
-            p.drawLine(QPointF(xs, a.top()), QPointF(xs, a.bottom()))
+            for d in {self.border_mm, self.border_mm + self.fade_mm}:
+                if d <= 0:
+                    continue
+                xs = self._x(sign * (self.length_mm / 2.0 - d))
+                p.drawLine(QPointF(xs, a.top()), QPointF(xs, a.bottom()))
         # The levels and their handles.
         font = _small_font(self, 8.5)
         bold = _small_font(self, 8.5, True)
@@ -497,17 +694,18 @@ class SectionProfile(_Draggable):
         p.setPen(_colour(TEXT, 0.85))
         r = hs["rim_mm"]
         p.drawText(QRectF(r.x() + 10, r.y() - 20, 120, 14),
-                   Qt.AlignmentFlag.AlignLeft, f"bordo {num(self.rim_mm)} mm")
+                   Qt.AlignmentFlag.AlignLeft,
+                   f"spessore al bordo {num(self.rim_mm)} mm")
         _handle(p, hs["fade_mm"], QColor(TEXT_DIM),
                 "fade_mm" in (self._hot, self._grab))
         f = hs["fade_mm"]
         p.setPen(_colour(TEXT_DIM))
         p.drawText(QRectF(f.x() + 10, f.y() - 8, 140, 16),
                    Qt.AlignmentFlag.AlignVCenter,
-                   f"raccordo {self.fade_mm:.0f} mm")
+                   f"transizione {self.fade_mm:.0f} mm")
         p.drawText(QRectF(a.left(), a.bottom() + 14, a.width(), 14),
                    Qt.AlignmentFlag.AlignRight,
-                   f"sezione lungo la lunghezza · altezze ingrandite "
+                   f"sezione longitudinale · scala verticale "
                    f"× {num(self.exaggeration(), 1)}")
         p.end()
 
@@ -517,33 +715,49 @@ class SectionProfile(_Draggable):
 # ---------------------------------------------------------------------- #
 class EdgeDetail(_Draggable):
     """The last centimetres of the plate's cut at the outline, at true
-    proportions (no vertical enlargement): the rounded top edge, the
-    straight wall and the chamfer at the foot, each with its handle."""
+    proportions (no vertical enlargement): the profile of the top edge
+    (fillet, elliptical fillet or bevel), the straight wall and the bevel
+    at the foot, each with its handles: the width of the top profile
+    (horizontal), its height (vertical, for the elliptical fillet and the
+    bevel) and the foot's bevel (horizontal)."""
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.u = np.zeros(0)            # distance from the outline, mm
         self.z = np.zeros(0)
+        self.profile = "raccordo"
         self.round_mm = 0.0             # asked for
         self.round_made = 0.0           # made (limited by the rim)
+        self.drop_mm = 2.0
+        self.drop_made = 0.0
         self.chamfer_mm = 0.0
         self.chamfer_made = 0.0
-        self.setFixedHeight(220)
+        self.edge_top = 4.0             # the rim before the profile
+        self.setFixedHeight(232)
 
     def set_profile(self, u, z, round_mm: float, round_made: float,
-                    chamfer_mm: float, chamfer_made: float) -> None:
+                    chamfer_mm: float, chamfer_made: float,
+                    profile: str = "raccordo", drop_mm: float = 0.0,
+                    drop_made: float | None = None,
+                    edge_top: float | None = None) -> None:
         self.u, self.z = np.asarray(u), np.asarray(z)
         self.round_mm, self.round_made = round_mm, round_made
         self.chamfer_mm, self.chamfer_made = chamfer_mm, chamfer_made
+        self.profile = profile
+        self.drop_mm = drop_mm
+        self.drop_made = round_made if drop_made is None else drop_made
+        if edge_top is not None:
+            self.edge_top = edge_top
         self.update()
 
     def span(self) -> float:
-        return max(14.0, 3.0 * self.round_made + 6.0)
+        return max(14.0, 1.6 * self.round_made + 6.0)
 
     def _frame(self):
         top = float(self.z[self.u <= self.span()].max()) if len(self.z) \
             else 10.0
-        area = QRectF(16, 10, self.width() - 32, self.height() - 34)
+        top = max(top, self.edge_top)
+        area = QRectF(16, 46, self.width() - 32, self.height() - 70)
         k = min(area.width() / self.span(), area.height() / max(top, 1.0))
         return area, k
 
@@ -556,20 +770,34 @@ class EdgeDetail(_Draggable):
             return 0.0
         return float(np.interp(u, self.u, self.z))
 
+    def _has_height(self) -> bool:
+        return self.profile in ("ellittico", "bisello") and \
+            self.round_made > 1e-6
+
     def handles(self) -> dict[str, QPointF]:
         r = self.round_made
-        return {"edge_round_mm": self._pt(r, self._z_at(r)),
-                "base_chamfer_mm": self._pt(self.chamfer_made, 0.0)}
+        out = {"edge_round_mm": self._pt(r, self._z_at(r)),
+               "base_chamfer_mm": self._pt(self.chamfer_made, 0.0)}
+        if self._has_height():
+            out["edge_drop_mm"] = self._pt(0.0, self._z_at(0.0))
+        return out
 
     def _cursor_for(self, name):
+        if name == "edge_drop_mm":
+            return Qt.CursorShape.SizeVerCursor
         return Qt.CursorShape.SizeHorCursor if name else \
             Qt.CursorShape.ArrowCursor
 
     def drag(self, name: str, pos: QPointF, start: bool) -> None:
         area, k = self._frame()
+        if name == "edge_drop_mm":
+            z = (area.bottom() - pos.y()) / k
+            value = round(min(15.0, max(0.2, self.edge_top - z)), 1)
+            self.changed.emit(name, value)
+            return
         u = max(0.0, (area.right() - pos.x()) / k)
         if name == "edge_round_mm":
-            value = round(min(15.0, u), 1)
+            value = round(min(25.0, u), 1)
         else:
             value = round(min(3.0, u), 1)
         self.changed.emit(name, value)
@@ -596,41 +824,64 @@ class EdgeDetail(_Draggable):
             p.setPen(QPen(_colour(TEXT, 0.9), 1.2))
             p.setBrush(_colour(TEXT, 0.13))
             p.drawPolygon(QPolygonF(list(reversed(list(poly)))))
+        # The sharp edge the profile replaces, dotted.
+        if self.round_made > 1e-6:
+            p.setPen(QPen(_colour(TEXT_DIM, 0.7), 1.0, Qt.PenStyle.DotLine))
+            corner = self._pt(0.0, self.edge_top)
+            p.drawLine(self._pt(0.0, self._z_at(0.0)), corner)
+            p.drawLine(corner, self._pt(self.round_made, self.edge_top))
         font = _small_font(self, 8.5)
         hs = self.handles()
-        for name, colour, text in (
-                ("edge_round_mm", ACCENT_CYAN, self._round_label()),
-                ("base_chamfer_mm", ACCENT_PINK, self._chamfer_label())):
-            hot = name in (self._hot, self._grab)
-            _handle(p, hs[name], QColor(colour), hot)
+        rows = [("edge_round_mm", ACCENT_CYAN, self._round_label()),
+                ("base_chamfer_mm", ACCENT_PINK, self._chamfer_label())]
+        for row, (name, colour, text) in enumerate(rows):
+            hot = name in (self._hot, self._grab) or (
+                name == "edge_round_mm"
+                and "edge_drop_mm" in (self._hot, self._grab))
             p.setFont(_small_font(self, 8.5, True) if hot else font)
             p.setPen(QColor(colour))
-            row = 0 if name == "edge_round_mm" else 1
-            p.drawText(QRectF(4, 8 + 18 * row, 220, 16),
+            p.drawText(QRectF(4, 6 + 18 * row, self.width() - 8, 16),
                        Qt.AlignmentFlag.AlignLeft, text)
+        for name, at in hs.items():
+            colour = ACCENT_PINK if name == "base_chamfer_mm" else ACCENT_CYAN
+            hot = name in (self._hot, self._grab)
+            if name == "edge_drop_mm":
+                p.setPen(QPen(QColor(colour), 1.4))
+                p.setBrush(QBrush(QColor(colour) if hot else QColor(BG_DEEP)))
+                p.drawEllipse(at, 5.5, 5.5)
+            else:
+                _handle(p, at, QColor(colour), hot)
         # Scale: 5 mm.
         p.setFont(font)
         p.setPen(_colour(TEXT_DIM))
         x0 = area.left()
         y0 = self.height() - 12
         p.drawLine(QPointF(x0, y0), QPointF(x0 + 5.0 * k, y0))
-        p.drawText(QRectF(x0 + 5.0 * k + 6, y0 - 8, 200, 16),
+        p.drawText(QRectF(x0 + 5.0 * k + 6, y0 - 8, 260, 16),
                    Qt.AlignmentFlag.AlignVCenter,
-                   "5 mm · il bordo in scala reale")
+                   "5 mm · sezione del bordo in scala 1:1")
         p.end()
 
     def _round_label(self) -> str:
-        if self.round_made <= 1e-6 and self.round_mm <= 1e-6:
-            return "spigolo vivo"
-        text = f"arrotondamento {num(self.round_made)} mm"
-        if self.round_made < self.round_mm - 0.05:
-            text += " (massimo)"
+        if self.round_made <= 1e-6:
+            return "bordo superiore: spigolo vivo"
+        w, h = num(self.round_made), num(self.drop_made)
+        if self.profile == "ellittico":
+            text = f"raccordo ellittico {w} × {h} mm"
+        elif self.profile == "bisello":
+            text = f"bisello superiore {w} × {h} mm"
+        else:
+            text = f"raccordo R {w} mm"
+        limited = self.round_made < self.round_mm - 0.05 or (
+            self._has_height() and self.drop_made < self.drop_mm - 0.05)
+        if limited:
+            text += " (limite dello spessore al bordo)"
         return text
 
     def _chamfer_label(self) -> str:
         if self.chamfer_made <= 1e-6:
-            return "nessuno smusso"
-        return f"smusso {num(self.chamfer_made)} mm"
+            return "base: spigolo vivo"
+        return f"bisello di base {num(self.chamfer_made)} mm × 45°"
 
 
 # ---------------------------------------------------------------------- #
@@ -638,26 +889,35 @@ class EdgeDetail(_Draggable):
 # ---------------------------------------------------------------------- #
 class PlanView(_Draggable):
     """The plate from above, to scale, on the printer's bed (when one is
-    chosen), with the relief as a picture inside the outline."""
+    chosen), with the relief as a picture inside the outline. Handles:
+    width and length (cyan), the outline's corners (pink: the
+    superellipse's exponent, or the corner radius of a rectangle or a
+    polygon) and the taper (white, at the far end)."""
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
+        from sogno_cane.print3d.relief import ReliefParams
+        self.params = ReliefParams()
         self.width_mm = 180.0
         self.length_mm = 300.0
         self.squareness = 2.0
+        self.pts = outline(90.0, 150.0, 2.0, 240)
         self.bed: tuple[float, float] | None = None
         self.fits = True
         self.image: QImage | None = None
         self._span = 320.0
-        self.setFixedHeight(250)
+        self._from = None
+        self.setFixedHeight(240)
 
-    def set_values(self, width: float, length: float, squareness: float,
-                   bed, fits: bool) -> None:
-        self.width_mm, self.length_mm = width, length
-        self.squareness = squareness
+    def set_values(self, params, bed, fits: bool) -> None:
+        from sogno_cane.print3d.shape import outline_for
+        self.params = params
+        self.width_mm, self.length_mm = params.width_mm, params.length_mm
+        self.squareness = params.squareness
+        self.pts = outline_for(params).points(240)
         self.bed, self.fits = bed, fits
         if not self._grab:
-            self._span = max(width, length,
+            self._span = max(self.width_mm, self.length_mm,
                              *(bed if bed else (0.0, 0.0))) * 1.12
         self.update()
 
@@ -675,36 +935,71 @@ class PlanView(_Draggable):
         c, k = self._centre(), self._scale()
         return QPointF(c.x() + x * k, c.y() - y * k)
 
+    def _shape_handle(self) -> str:
+        return "squareness" if self.params.outline_kind == "ellisse" \
+            else "corner_mm"
+
     def handles(self) -> dict[str, QPointF]:
+        pts = self.pts
         a, b = self.width_mm / 2.0, self.length_mm / 2.0
-        t = 2.0 ** (-1.0 / self.squareness)
-        return {"width_mm": self._pt(a, 0.0),
-                "length_mm": self._pt(0.0, b),
-                "squareness": self._pt(a * t, b * t)}
+        # On a flat side, the middle of it.
+        xr = pts[pts[:, 0] >= pts[:, 0].max() - 0.05]
+        right = xr[np.argmin(np.abs(xr[:, 1]))]
+        yt = pts[pts[:, 1] >= pts[:, 1].max() - 0.05]
+        top = yt[np.argmin(np.abs(yt[:, 0]))]
+        corner = pts[np.argmax(pts[:, 0] / a + pts[:, 1] / b)]
+        # The taper's handle: on the right side, near the far end.
+        side = pts[pts[:, 0] > 0]
+        far = side[np.argmin(np.abs(side[:, 1] - 0.8 * b))]
+        return {"width_mm": self._pt(float(right[0]), float(right[1])),
+                "length_mm": self._pt(float(top[0]), float(top[1])),
+                self._shape_handle(): self._pt(float(corner[0]),
+                                               float(corner[1])),
+                "taper": self._pt(float(far[0]), float(far[1]))}
 
     def _cursor_for(self, name):
         return {"width_mm": Qt.CursorShape.SizeHorCursor,
                 "length_mm": Qt.CursorShape.SizeVerCursor,
-                "squareness": Qt.CursorShape.SizeBDiagCursor}.get(
+                "taper": Qt.CursorShape.SizeHorCursor,
+                "squareness": Qt.CursorShape.SizeBDiagCursor,
+                "corner_mm": Qt.CursorShape.SizeBDiagCursor}.get(
                     name, Qt.CursorShape.ArrowCursor)
 
     def drag(self, name: str, pos: QPointF, start: bool) -> None:
+        from sogno_cane.print3d.shape import corner_handle, max_corner
         c, k = self._centre(), self._scale()
         x = (pos.x() - c.x()) / k
         y = (c.y() - pos.y()) / k
+        p = self.params
+        if start:
+            self._from = (x, y, p.corner_mm, p.taper)
+        x0, y0, corner0, taper0 = self._from
         if name == "width_mm":
             value = float(round(min(400.0, max(30.0, 2.0 * abs(x)))))
             self.width_mm = value
         elif name == "length_mm":
             value = float(round(min(400.0, max(30.0, 2.0 * abs(y)))))
             self.length_mm = value
-        else:
+        elif name == "squareness":
             a, b = self.width_mm / 2.0, self.length_mm / 2.0
             t = (abs(x) / a + abs(y) / b) / 2.0
             t = min(2.0 ** (-1.0 / 10.0), max(2.0 ** -0.5, t))
             value = round(math.log(0.5) / math.log(t), 2)
             value = min(10.0, max(2.0, value))
             self.squareness = value
+        elif name == "corner_mm":
+            info = corner_handle(p)
+            if info is None:
+                return
+            _v, inward, gain = info
+            moved = (x - x0) * inward[0] + (y - y0) * inward[1]
+            value = corner0 + moved * gain
+            value = round(min(max_corner(p), max(0.0, value)) * 2.0) / 2.0
+        else:                                   # taper
+            b = self.length_mm / 2.0
+            a = self.width_mm / 2.0
+            value = taper0 + (x0 - x) / max(0.8 * a, 1.0)
+            value = round(min(0.5, max(-0.5, value)), 2)
         self.changed.emit(name, value)
 
     def paintEvent(self, event) -> None:  # noqa: N802 - Qt name
@@ -724,9 +1019,7 @@ class PlanView(_Draggable):
             p.drawText(QRectF(rect.left() + 4, rect.top() + 2, 200, 14),
                        Qt.AlignmentFlag.AlignLeft,
                        f"piano {bw:.0f} × {bh:.0f} mm")
-        pts = outline(self.width_mm / 2.0, self.length_mm / 2.0,
-                      self.squareness, 160)
-        poly = QPolygonF([self._pt(x, y) for x, y in pts])
+        poly = QPolygonF([self._pt(float(x), float(y)) for x, y in self.pts])
         path = QPainterPath()
         path.addPolygon(poly)
         path.closeSubpath()
@@ -759,11 +1052,23 @@ class PlanView(_Draggable):
         p.drawText(QRectF(-80, -14, 160, 14), Qt.AlignmentFlag.AlignCenter,
                    f"lunghezza {self.length_mm:.0f} mm")
         p.restore()
+        colours = {"width_mm": ACCENT_CYAN, "length_mm": ACCENT_CYAN,
+                   "squareness": ACCENT_PINK, "corner_mm": ACCENT_PINK,
+                   "taper": TEXT}
         for name, at in self.handles().items():
-            _handle(p, at, QColor(ACCENT_CYAN if name != "squareness"
-                                  else ACCENT_PINK),
+            _handle(p, at, QColor(colours[name]),
                     name in (self._hot, self._grab))
-        if not self.fits and self.bed:
+        # What the handle under the pointer does.
+        tips = {"width_mm": "larghezza", "length_mm": "lunghezza",
+                "squareness": "contorno: dall'ellisse al rettangolo",
+                "corner_mm": "raggio degli angoli",
+                "taper": "rastremazione verso l'estremità superiore"}
+        name = self._grab or self._hot
+        p.setPen(_colour(TEXT_DIM))
+        if name in tips:
+            p.drawText(QRectF(0, self.height() - 16, self.width(), 16),
+                       Qt.AlignmentFlag.AlignCenter, tips[name])
+        elif not self.fits and self.bed:
             p.setPen(QColor(ACCENT_PINK))
             p.drawText(QRectF(0, self.height() - 16, self.width(), 16),
                        Qt.AlignmentFlag.AlignCenter,

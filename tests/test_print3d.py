@@ -6,6 +6,7 @@ flat base, with no folds and no degenerate triangles, never thinner than
 the minimum, and the files the slicers read hold exactly that solid.
 """
 import json
+import math
 import os
 import random
 import xml.etree.ElementTree as ET
@@ -17,6 +18,8 @@ import pytest
 from sogno_cane.print3d.export import read_stl, write_model
 from sogno_cane.print3d.relief import (
     BANDS,
+    EDGE_PROFILES,
+    OUTLINE_KINDS,
     ReliefParams,
     character_curve,
     compute_field,
@@ -62,10 +65,13 @@ def _printable(mesh, params):
     chamfer = effective_chamfer(params)
     on_chamfer = np.isclose(v[others, 2], chamfer)
     assert (on_bed | on_chamfer).all()
-    # The wall keeps a straight part between the rounded edge and the
-    # chamfer.
-    rim_z = v[np.unique(mesh.faces[:mesh.top_faces])][:, 2]
-    assert rim_z.min() >= chamfer + 0.5 - 1e-6
+    # The wall keeps a straight part between the profiled edge and the
+    # bevel at the foot: the top's outline ring stands above it.
+    wall = mesh.faces[mesh.top_faces:mesh.top_faces
+                      + mesh.info["wall_faces"]]
+    rim = np.intersect1d(np.unique(wall), top_ids)
+    assert len(rim) > 0
+    assert v[rim, 2].min() >= chamfer + 0.5 - 1e-6
     # Volume from the mesh matches footprint x mean height, roughly.
     assert signed_volume(v, mesh.faces) > 0
     return r
@@ -103,10 +109,14 @@ def test_random_parameters_are_always_printable(waves):
                 continue
             kw[name] = rng.uniform(lo, hi)
         kw["band"] = rng.choice(list(BANDS))
+        kw["outline_kind"] = rng.choice(OUTLINE_KINDS)
+        kw["edge_profile"] = rng.choice(EDGE_PROFILES)
         kw["resolution_mm"] = rng.uniform(1.5, 3.0)
         kw["start_s"] = rng.uniform(0, 80)
         p = ReliefParams(**kw).clamped()
-        _printable(build_mesh(p, waves), p)
+        mesh = build_mesh(p, waves)
+        _printable(mesh, p)
+        assert mesh.triangle_count == estimate_triangles(p)
 
 
 def test_fine_resolution_is_printable_and_matches_the_estimate(waves):
@@ -852,4 +862,250 @@ def test_dragging_the_edge_detail(app, tmp_path):
     p = panel.params.clamped()
     assert edge._z_at(0.0) == pytest.approx(
         edge_height(p) - effective_round(p), abs=0.05)
+    panel.close()
+
+
+# ---------------------------------------------------------------------- #
+# Outlines, edge profiles, positions of the waves (0.10.3)               #
+# ---------------------------------------------------------------------- #
+@pytest.mark.parametrize("kind,extra", [
+    ("rettangolo", dict(corner_mm=0.0)),
+    ("rettangolo", dict(corner_mm=12.0, taper=0.3)),
+    ("rettangolo", dict(corner_mm=500.0)),               # a stadium
+    ("poligono", dict(sides=3, corner_mm=0.0, taper=-0.5)),
+    ("poligono", dict(sides=6, corner_mm=8.0)),
+    ("poligono", dict(sides=12, corner_mm=200.0)),       # a disc
+    ("ellisse", dict(taper=0.5, squareness=6.0)),
+])
+@pytest.mark.parametrize("size", [(30.0, 400.0), (220.0, 160.0)])
+def test_every_outline_is_printable_and_fits_its_size(waves, kind, extra,
+                                                      size):
+    p = ReliefParams(outline_kind=kind, width_mm=size[0], length_mm=size[1],
+                     resolution_mm=2.0, edge_round_mm=4.0,
+                     edge_profile="ellittico", edge_drop_mm=1.5,
+                     base_chamfer_mm=0.6, border_mm=6.0, **extra).clamped()
+    mesh = build_mesh(p, waves)
+    _printable(mesh, p)
+    assert mesh.triangle_count == estimate_triangles(p)
+    w, l, _h = np.ptp(mesh.vertices, axis=0)
+    assert w == pytest.approx(p.width_mm, abs=0.6)
+    assert l == pytest.approx(p.length_mm, abs=0.6)
+
+
+def test_random_outlines_never_fold():
+    from sogno_cane.print3d.solid import topology_for
+
+    rng = random.Random(103)
+    for _ in range(150):
+        p = ReliefParams(
+            outline_kind=rng.choice(OUTLINE_KINDS),
+            width_mm=rng.uniform(30, 400), length_mm=rng.uniform(30, 400),
+            squareness=rng.uniform(2, 10),
+            corner_mm=rng.choice([0.0, rng.uniform(0, 200)]),
+            sides=rng.randint(3, 12), taper=rng.uniform(-0.5, 0.5),
+            edge_round_mm=rng.choice([0.0, rng.uniform(0, 25)]),
+            edge_profile=rng.choice(EDGE_PROFILES),
+            rim_mm=rng.uniform(1, 30), min_mm=rng.uniform(0.6, 10),
+            base_chamfer_mm=rng.choice([0.0, rng.uniform(0, 3)])).clamped()
+        t = topology_for(p, rng.uniform(0.6, 3.0))
+        f = t.faces[:t.top_faces]
+        x, y = t.x, t.y
+        area = ((x[f[:, 1]] - x[f[:, 0]]) * (y[f[:, 2]] - y[f[:, 0]])
+                - (y[f[:, 1]] - y[f[:, 0]]) * (x[f[:, 2]] - x[f[:, 0]]))
+        assert (area > 1e-9).all(), p
+        assert edge_check(t.faces) == (0, 0), p
+        # The base ring turns once around the centre: no fold under the
+        # model either.
+        b, nb = t.base_xy, np.roll(t.base_xy, -1, axis=0)
+        assert (b[:, 0] * nb[:, 1] - b[:, 1] * nb[:, 0] > 0).all(), p
+
+
+def test_outline_distance_and_ratio_agree():
+    from sogno_cane.print3d.shape import make_outline
+
+    for ol in (make_outline("rettangolo", 200, 120, corner_mm=10),
+               make_outline("poligono", 180, 200, sides=5, corner_mm=4,
+                            taper=0.2),
+               make_outline("ellisse", 150, 210, taper=0.22)):
+        pts = ol.points(400)
+        assert np.allclose(ol.ratio(pts[:, 0], pts[:, 1]), 1.0, atol=2e-3)
+        assert np.allclose(ol.edge_distance(pts[:, 0], pts[:, 1]), 0.0,
+                           atol=0.2)
+        assert ol.ratio(0.0, 0.0) == pytest.approx(0.0)
+        inner = ol.edge_distance(0.0, 0.0)
+        assert inner == pytest.approx(ol.inner, rel=0.05)
+    rect = make_outline("rettangolo", 200, 120, corner_mm=10)
+    # On the long side, 20 mm in: 20 mm from the edge.
+    assert rect.edge_distance(0.0, 40.0) == pytest.approx(20.0, abs=0.3)
+
+
+@pytest.mark.parametrize("profile", ["raccordo", "ellittico", "bisello"])
+def test_edge_profiles_have_their_shape(waves, profile):
+    from sogno_cane.print3d.relief import (
+        edge_height,
+        edge_profile_dims,
+        round_edge,
+    )
+
+    p = ReliefParams(rim_mm=10.0, min_mm=2.0, edge_profile=profile,
+                     edge_round_mm=8.0, edge_drop_mm=3.0).clamped()
+    w, h = edge_profile_dims(p)
+    assert w == pytest.approx(8.0)
+    assert h == pytest.approx(8.0 if profile == "raccordo" else 3.0)
+    top = edge_height(p)
+    d = np.array([0.0, w / 2.0, w, w + 5.0])
+    z = round_edge(p, np.full(4, top), d)
+    assert z[0] == pytest.approx(top - h)
+    assert z[2] == pytest.approx(top) and z[3] == pytest.approx(top)
+    mid = top - h + h * (0.5 if profile == "bisello" else math.sqrt(0.75))
+    assert z[1] == pytest.approx(mid)
+    # Too tall for the rim: limited, the minimum and the wall kept.
+    q = ReliefParams(rim_mm=4.0, min_mm=2.0, edge_profile=profile,
+                     edge_round_mm=12.0, edge_drop_mm=10.0,
+                     base_chamfer_mm=1.0, resolution_mm=2.0).clamped()
+    _w, h = edge_profile_dims(q)
+    assert h <= edge_height(q) - 2.0 + 1e-9
+    _printable(build_mesh(q, waves), q)
+
+
+def test_border_stays_flat_at_the_rim(waves):
+    from sogno_cane.print3d.relief import heights_from
+
+    p = ReliefParams(rim_mm=5.0, border_mm=10.0, fade_mm=20.0).clamped()
+    r = np.linspace(-1.0, 1.0, 9)
+    flat = heights_from(p, r, np.full(9, 6.0))
+    assert np.ptp(flat) < 1e-9                       # the relief is gone
+    assert flat[0] == pytest.approx(5.0, abs=0.1)    # the rim (soft floor)
+    inside = heights_from(p, r, np.full(9, 40.0))
+    assert np.ptp(inside) > 5.0
+
+
+def test_shifting_a_family_moves_its_crests(waves):
+    p = ReliefParams(cross_deg=0.0, balance=1.0, fan_deg=0.0, warp_mm=0.0,
+                     direction_deg=90.0, smooth_mm=0.0)
+    q = ReliefParams(**p.to_dict())
+    q.shift_a_mm = 12.0
+    f0 = compute_field(p, waves, step=1.0)
+    f1 = compute_field(q, waves, step=1.0)
+    # Family a runs along y: shifted by 12 mm, the relief at y + 12 is the
+    # relief that was at y (inside the plate).
+    y = np.linspace(-100.0, 80.0, 200)
+    x = np.zeros_like(y)
+    a = f0.sample(x, y)
+    b = f1.sample(x, y + 12.0)
+    assert np.corrcoef(a, b)[0, 1] > 0.98
+    # Shifting the other family (weighted out) changes nothing.
+    q2 = ReliefParams(**p.to_dict())
+    q2.shift_b_mm = 30.0
+    assert np.allclose(compute_field(q2, waves, step=1.0).r, f0.r)
+
+
+def test_old_parameter_files_keep_their_outline_and_edge():
+    p = ReliefParams.from_dict({"width_mm": 150.0, "edge_round_mm": 3.0})
+    assert p.outline_kind == "ellisse" and p.taper == 0.0
+    assert p.edge_profile == "raccordo" and p.border_mm == 0.0
+    assert p.shift_a_mm == 0.0 and p.shift_b_mm == 0.0
+    bad = ReliefParams.from_dict({"outline_kind": "stella",
+                                  "edge_profile": 7})
+    assert bad.outline_kind == "ellisse" and bad.edge_profile == "raccordo"
+
+
+def test_panel_outline_and_profile_choices(app, tmp_path):
+    panel = _shown_panel(app, tmp_path)
+    panel.show_step(3)
+    app.processEvents()
+    rows = panel.rows
+
+    def shown(name):
+        return rows[name].field.isVisibleTo(panel)
+
+    assert shown("squareness") and not shown("corner_mm")
+    panel._kind_buttons["poligono"].click()
+    assert panel.params.outline_kind == "poligono"
+    assert shown("sides") and shown("corner_mm") and not shown("squareness")
+    rows["sides"].slider.setValue(5)
+    assert panel.params.sides == 5 and isinstance(panel.params.sides, int)
+    assert "pentagono" in rows["sides"].label.text()
+    assert panel.report.watertight
+    panel._kind_buttons["rettangolo"].click()
+    assert not shown("sides")
+    # The corner handle on the plan rounds the corners.
+    from PySide6.QtCore import QPointF
+
+    plan = panel.plan
+    panel._set("corner_mm", 5.0)
+    h = plan.handles()["corner_mm"]
+    _press_drag_release(plan, h, QPointF(h.x() - 12, h.y() + 12))
+    assert panel.params.corner_mm > 10.0
+    h = plan.handles()["taper"]
+    _press_drag_release(plan, h, QPointF(h.x() - 20, h.y()))
+    assert panel.params.taper > 0.05
+    assert panel.report.watertight
+    w, l, _h = panel.report.size_mm
+    assert w == pytest.approx(panel.params.width_mm, abs=0.6)
+    # The edge: sharp, then an elliptical fillet with its height.
+    panel.show_step(4)
+    app.processEvents()
+    assert not shown("edge_round_mm")
+    assert panel._profile_buttons["vivo"].isChecked()
+    panel._profile_buttons["ellittico"].click()
+    assert panel.params.edge_profile == "ellittico"
+    assert panel.params.edge_round_mm > 0
+    assert shown("edge_round_mm") and shown("edge_drop_mm")
+    label = panel._forms["edge_round_mm"].labelForField(
+        rows["edge_round_mm"].field)
+    assert label.text() == "larghezza del profilo"
+    panel._set("rim_mm", 9.0)
+    edge = panel.edge
+    h = edge.handles()["edge_drop_mm"]
+    _, k = edge._frame()
+    _press_drag_release(edge, h, QPointF(h.x(), h.y() - 1.0 * k))
+    assert panel.params.edge_drop_mm == pytest.approx(1.0, abs=0.25)
+    panel._profile_buttons["vivo"].click()
+    assert panel.params.edge_round_mm == 0.0 and not shown("edge_round_mm")
+    panel._profile_buttons["raccordo"].click()
+    assert panel.params.edge_round_mm > 0        # the last width comes back
+    assert panel.report.watertight
+    panel.close()
+
+
+def test_dial_moves_each_family_and_snaps(app, tmp_path):
+    from PySide6.QtCore import QPointF
+
+    panel = _shown_panel(app, tmp_path)
+    panel.show_step(1)
+    app.processEvents()
+    dial = panel.dial
+    before = panel.mesh.vertices.copy()
+    steps = len(panel._history)
+    h = dial.handles()["sb"]
+    th = np.radians(dial.family_angles()[1])
+    k = dial._scale()
+    to = QPointF(h.x() + 20 * k * np.cos(th), h.y() - 20 * k * np.sin(th))
+    _press_drag_release(dial, h, to)
+    assert panel.params.shift_b_mm == pytest.approx(20.0, abs=1.0)
+    assert panel.params.shift_a_mm == 0.0
+    assert not np.allclose(panel.mesh.vertices, before)
+    assert len(panel._history) == steps + 1
+    assert "+ 20" in panel.rows["shift_b_mm"].label.text() or \
+        "+ 19" in panel.rows["shift_b_mm"].label.text() or \
+        "+ 21" in panel.rows["shift_b_mm"].label.text()
+    # Family angles go by whole degrees.
+    c, r = dial._geometry()
+    start = dial.handles()["a"]
+    _press_drag_release(dial, start,
+                        dial._point(dial.family_angles()[1] + 47.3, r))
+    assert panel.params.cross_deg == pytest.approx(
+        round(panel.params.cross_deg))
+    # The fan's handle opens the fan.
+    panel._set("fan_deg", 10.0)
+    h = dial.handles()["fan"]
+    a = dial.family_angles()[0]
+    _press_drag_release(dial, h, dial._point(a + 12.0, r * 0.84))
+    assert panel.params.fan_deg == pytest.approx(24.0, abs=2.0)
+    # The exact sliders and the centre button.
+    panel.rows["cross_deg"].slider.setValue(60)
+    assert panel.params.cross_deg == pytest.approx(60.0)
+    panel._apply({"shift_a_mm": 0.0, "shift_b_mm": 0.0})
+    assert panel.params.shift_b_mm == 0.0
     panel.close()

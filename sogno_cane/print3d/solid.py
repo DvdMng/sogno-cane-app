@@ -27,12 +27,10 @@ from sogno_cane.print3d.relief import (
     effective_chamfer,
     effective_round,
     heights_from,
-    outline,
-    perimeter,
     _gaussian,
-    radius_ratio,
     round_edge,
 )
+from sogno_cane.print3d.shape import Outline, SuperEllipse, outline_for
 
 PLA_DENSITY = 1.24           # g / cm3
 
@@ -104,17 +102,20 @@ class Topology:
 EDGE_BAND_MAX_RINGS = 40
 
 
-def _ring_plan(a: float, b: float, n: float, res: float,
-               band_mm: float) -> tuple[int, list[tuple[float, int]]]:
-    """The outline's point count and the rings (rho, points) from the
-    centre out. Within ``band_mm`` of the outline the rings are closer
-    (a third of the resolution), so a rounded edge is drawn smoothly."""
-    count = max(24, int(math.ceil(perimeter(a, b, n) / res)))
-    rings = max(2, int(math.ceil(max(a, b) / res)))
+def _ring_plan(ol: Outline, res: float,
+               band_mm: float) -> tuple[int, list[tuple[float, int, bool]]]:
+    """The outline's point count and the rings (rho, points, in the band)
+    from the centre out. Within ``band_mm`` of the outline the rings are
+    closer (a third of the resolution), so a profiled edge is drawn
+    smoothly; there every ring is a scaled copy of the outline, point for
+    point, so the thin strips between them cannot fold."""
+    count = max(24, int(math.ceil(ol.perimeter() / res)))
+    rings = max(2, int(math.ceil(ol.outer / res)))
     rhos = [k / rings for k in range(1, rings + 1)]
+    start = 2.0
     if band_mm > 0.0:
-        band = min(0.5, band_mm / min(a, b))
-        fine = max(0.15, res / 3.0) / max(a, b)
+        band = min(0.5, band_mm / ol.inner)
+        fine = max(0.15, res / 3.0) / ol.outer
         k = min(EDGE_BAND_MAX_RINGS, int(math.ceil(band / fine)))
         start = 1.0 - band
         # No coarse ring just inside the band: two rings almost on top of
@@ -125,8 +126,36 @@ def _ring_plan(a: float, b: float, n: float, res: float,
     out = []
     for i, rho in enumerate(rhos):
         last = i == len(rhos) - 1
-        m = count if last else max(8, int(round(count * rho)))
-        out.append((rho, m))
+        in_band = last or rho >= start - 1e-12
+        m = count if in_band else max(8, int(round(count * rho)))
+        out.append((rho, m, in_band))
+    return count, out
+
+
+def _merge(uniform: np.ndarray, features: np.ndarray, m: int) -> np.ndarray:
+    """A ring's fractions: the uniform ones and the outline's corners (so
+    every ring has its points where the outline turns sharply)."""
+    if len(features) == 0:
+        return uniform
+    gap = np.abs(uniform[:, None] - features[None, :])
+    gap = np.minimum(gap, 1.0 - gap).min(1)
+    keep = uniform[gap > 0.35 / m]
+    return np.unique(np.concatenate([keep, features]))
+
+
+def _ring_fractions(ol: Outline, res: float, band_mm: float):
+    """(rho, fractions along the outline) of every ring, centre out."""
+    count, plan = _ring_plan(ol, res, band_mm)
+    feats = ol.features()
+    full = _merge(np.arange(count) / count, feats, count)
+    out = []
+    for k, (rho, m, in_band) in enumerate(plan, start=1):
+        if in_band:
+            out.append((rho, full))
+            continue
+        # Alternate rings start half a step later: better triangles.
+        frac = (np.arange(m) + (0.5 if k % 2 else 0.0)) / m
+        out.append((rho, _merge(frac, feats, m)))
     return count, out
 
 
@@ -139,26 +168,25 @@ def _support(edge: np.ndarray) -> np.ndarray:
     return np.maximum((edge * nrm).sum(1), 1e-6)
 
 
-def _ring_mesh(a: float, b: float, n: float, res: float, band_mm: float):
+def _ring_mesh(ol: Outline, res: float, band_mm: float):
     """The top as rings: x, y, distance from the outline, triangles, the
     outline ring's indices and points."""
-    count, plan = _ring_plan(a, b, n, res, band_mm)
-    edge = outline(a, b, n, count)
+    count, plan = _ring_fractions(ol, res, band_mm)
+    full = plan[-1][1]
+    edge = ol.at(full, count)
     reach = _support(edge)
-    frac_full = np.arange(count) / count
-    xs, ys, dist = [np.zeros(1)], [np.zeros(1)], [np.array([min(a, b)])]
+    xs, ys, dist = [np.zeros(1)], [np.zeros(1)], [np.array([ol.inner])]
     ring_idx, ring_frac = [], []
     start = 1
-    for k, (rho, m) in enumerate(plan, start=1):
-        last = k == len(plan)
-        # Alternate rings start half a step later: better triangles.
-        frac = (np.arange(m) + (0.5 if (k % 2 and not last) else 0.0)) / m
-        if last:
-            px, py = edge[:, 0].copy(), edge[:, 1].copy()
+    for k, (rho, frac) in enumerate(plan, start=1):
+        m = len(frac)
+        if frac is full:
+            px, py = edge[:, 0], edge[:, 1]
+            h = reach
         else:
-            px = np.interp(frac, frac_full, edge[:, 0], period=1.0)
-            py = np.interp(frac, frac_full, edge[:, 1], period=1.0)
-        h = np.interp(frac, frac_full, reach, period=1.0)
+            pts = ol.at(frac, count)
+            px, py = pts[:, 0], pts[:, 1]
+            h = np.interp(frac, full, reach, period=1.0)
         xs.append(px * rho)
         ys.append(py * rho)
         dist.append((1.0 - rho) * h)
@@ -180,21 +208,22 @@ def _clamp_res(res: float) -> float:
 
 def build_topology(width_mm: float, length_mm: float, squareness: float,
                    resolution_mm: float, band_mm: float = 0.0,
-                   chamfer_mm: float = 0.0) -> Topology:
+                   chamfer_mm: float = 0.0,
+                   shape: Outline | None = None) -> Topology:
     """The mesh for a plate: rings at the resolution (closer within
     ``band_mm`` of the outline), the wall (with a chamfer at its foot)
-    and the base."""
+    and the base. ``shape`` is the outline (default: the superellipse of
+    the width, length and squareness)."""
     res = _clamp_res(resolution_mm)
-    a, b, n = width_mm / 2.0, length_mm / 2.0, squareness
-    x, y, d, top, rim, rings = _ring_mesh(a, b, n, res, band_mm)
+    ol = shape if shape is not None else SuperEllipse(
+        width_mm / 2.0, length_mm / 2.0, squareness)
+    x, y, d, top, rim, rings = _ring_mesh(ol, res, band_mm)
     n_top = len(x)
     count = len(rim)
     edge = np.stack([x[rim], y[rim]], axis=1)
     c = max(0.0, float(chamfer_mm))
     if c > 1e-6:
-        k = radius_ratio(edge[:, 0], edge[:, 1], max(a - c, 1.0),
-                         max(b - c, 1.0), n)
-        base_xy = edge / k[:, None]
+        base_xy = ol.inset(edge, _support(edge), c)
     else:
         c = 0.0
         base_xy = edge.copy()
@@ -234,21 +263,10 @@ def net_spacing(levels: int) -> float:
 
 def edge_distance(x: np.ndarray, y: np.ndarray, a: float, b: float,
                   n: float) -> np.ndarray:
-    """Distance of points from the outline, along its normal (0 outside):
-    the gap between the outline and the outline scaled down to pass
-    through the point."""
-    x = np.asarray(x, dtype=np.float64)
-    y = np.asarray(y, dtype=np.float64)
-    rr = radius_ratio(x, y, a, b, n)
-    safe = np.maximum(rr, 1e-9)
-    qx, qy = x / safe, y / safe                     # on the outline
-    gx = np.sign(qx) * np.abs(qx / a) ** (n - 1.0) / a
-    gy = np.sign(qy) * np.abs(qy / b) ** (n - 1.0) / b
-    norm = np.maximum(np.hypot(gx, gy), 1e-12)
-    support = (qx * gx + qy * gy) / norm
-    d = (1.0 - rr) * support
-    d = np.where(rr < 1e-9, min(a, b), d)
-    return np.maximum(d, 0.0)
+    """Distance of points from the superellipse's outline, along its
+    normal (0 outside): the gap between the outline and the outline scaled
+    down to pass through the point."""
+    return SuperEllipse(a, b, n).edge_distance(x, y)
 
 
 @dataclass
@@ -300,20 +318,21 @@ def _bspline(t: np.ndarray) -> list[np.ndarray]:
 def control_net(params: ReliefParams, fld: Field) -> ControlNet:
     p = params
     h = net_spacing(p.subdivision)
-    a, b, n = p.width_mm / 2.0, p.length_mm / 2.0, p.squareness
+    ol = outline_for(p)
+    a, b = ol.a, ol.b
     xs = np.arange(-a - 3.0 * h, a + 3.0 * h + 1e-9, h)
     ys = np.arange(-b - 3.0 * h, b + 3.0 * h + 1e-9, h)
     gx, gy = np.meshgrid(xs, ys)
     blurred = Field(r=_gaussian(fld.r, 0.4 * h / fld.step), x0=fld.x0,
                     y0=fld.y0, step=fld.step)
     r = blurred.sample(gx, gy)
-    edge = edge_distance(gx, gy, a, b, n)
+    edge = ol.edge_distance(gx, gy)
     return ControlNet(r=r, edge=edge, x0=float(xs[0]), y0=float(ys[0]), h=h)
 
 
 def edge_band(params: ReliefParams) -> float:
-    """How wide the band of closer rings along the outline is: the rounded
-    edge's radius, rounded up to whole millimetres (so a moving control
+    """How wide the band of closer rings along the outline is: the edge
+    profile's width, rounded up to whole millimetres (so a moving control
     rarely changes the mesh)."""
     r = effective_round(params)
     return float(math.ceil(r)) if r > 1e-6 else 0.0
@@ -322,7 +341,8 @@ def edge_band(params: ReliefParams) -> float:
 def topology_for(params: ReliefParams, res: float) -> Topology:
     p = params
     return build_topology(p.width_mm, p.length_mm, p.squareness, res,
-                          edge_band(p), effective_chamfer(p))
+                          edge_band(p), effective_chamfer(p),
+                          shape=outline_for(p))
 
 
 def top_heights(params: ReliefParams, topo: Topology, fld: Field,
@@ -374,17 +394,27 @@ def build_mesh(params: ReliefParams, waves: Waves,
     return assemble(topo, top_heights(p, topo, fld))
 
 
+_RING_SIZES: dict = {}
+
+
 def estimate_triangles(params: ReliefParams,
                        resolution_mm: float | None = None) -> int:
     """The triangle count ``build_mesh`` will give, without building."""
     p = params.clamped()
     res = _clamp_res(resolution_mm if resolution_mm is not None
                      else p.resolution_mm)
-    a, b, n = p.width_mm / 2.0, p.length_mm / 2.0, p.squareness
-    count, plan = _ring_plan(a, b, n, res, edge_band(p))
-    ms = [m for _rho, m in plan]
+    ol = outline_for(p)
+    key = (ol.key, round(res, 6), edge_band(p))
+    ms = _RING_SIZES.get(key)
+    if ms is None:
+        _count, plan = _ring_fractions(ol, res, edge_band(p))
+        ms = [len(f) for _rho, f in plan]
+        if len(_RING_SIZES) > 64:
+            _RING_SIZES.clear()
+        _RING_SIZES[key] = ms
+    count = ms[-1]
     top = ms[0] + sum(ms[k] + ms[k + 1] for k in range(len(ms) - 1))
-    walls = 4 if p.base_chamfer_mm > 1e-6 else 2
+    walls = 4 if effective_chamfer(p) > 1e-6 else 2
     return top + (walls + 1) * count
 
 

@@ -1,14 +1,18 @@
 """STAMPA 3D: printable plates whose relief is drawn by EEG waves.
 
-The model is made in five steps, one page each on the left:
+The model is made in six steps, one page each on the left:
 
 1. ORIGINE: where the waves come from (simulated EEG, a recording or a
    session of the archive, an EEG file) and which stretch of the signal;
-2. ONDE: how the two families of waves cross the plate (a dial);
+2. ONDE: how the two families of waves lie on the plate (a map of the
+   plate with each family's direction and position, and exact sliders);
 3. RILIEVO: how high the crests rise and how deep the valleys go (the
    model's section, with a handle for every level);
-4. FORMA: the plate's size and outline (a plan on the printer's bed);
-5. STAMPA: printer, resolution, file format, the full check.
+4. FORMA: the plate's outline (ellipse, rectangle or polygon, with
+   corner radius and taper) and size, on the printer's bed;
+5. BORDO: the edge's profile (fillet, elliptical fillet, bevel), the
+   bevel at the foot, the rim, the flat border and the transition;
+6. STAMPA: printer, resolution, file format, the full check.
 
 On the right: starting points with a picture of each, the model in 3D,
 and a bar with the state of the model and the export, always at hand.
@@ -70,11 +74,13 @@ from sogno_cane.print3d.relief import (
     _segment,
     bandpass,
     compute_field,
+    edge_height,
+    edge_profile_dims,
     effective_chamfer,
-    effective_round,
     heights_from,
     round_edge,
 )
+from sogno_cane.print3d.shape import max_corner, outline_for
 from sogno_cane.print3d.solid import build_mesh, estimate_triangles, report
 from sogno_cane.ui.model_view import (
     NAVIGATION_HINT,
@@ -131,7 +137,7 @@ PRESETS = (
      dict(band="theta", field_s=1.3, cross_deg=30.0, fan_deg=10.0,
           warp_mm=16.0, peaks_mm=7.0, valleys_mm=6.0, smooth_mm=2.5,
           character=-0.3)),
-    ("creste", "Creste aguzze",
+    ("creste", "Creste acute",
      "Il rilievo si abbassa e restano in evidenza le creste più alte.",
      dict(band="theta-alfa", field_s=2.5, peaks_mm=10.0, valleys_mm=3.0,
           character=0.8, smooth_mm=1.0, fan_deg=14.0)),
@@ -147,18 +153,58 @@ PRESETS = (
           character=-0.6, smooth_mm=3.0)),
 )
 _PRESET_KEYS = ("band", "field_s", "direction_deg", "cross_deg", "fan_deg",
-                "balance", "warp_mm", "mean_mm", "peaks_mm", "valleys_mm",
-                "character", "smooth_mm")
+                "balance", "warp_mm", "shift_a_mm", "shift_b_mm", "mean_mm",
+                "peaks_mm", "valleys_mm", "character", "smooth_mm")
+
+def _shape(kind: str, width: float, length: float, squareness=2.0,
+           corner=20.0, sides=6, taper=0.0) -> dict:
+    return dict(outline_kind=kind, width_mm=width, length_mm=length,
+                squareness=squareness, corner_mm=corner, sides=sides,
+                taper=taper)
+
 
 SHAPES = (
-    ("ELLISSE 180 × 300", dict(width_mm=180.0, length_mm=300.0,
-                               squareness=2.0)),
-    ("OVALE 120 × 200", dict(width_mm=120.0, length_mm=200.0,
-                             squareness=2.0)),
-    ("CERCHIO Ø 160", dict(width_mm=160.0, length_mm=160.0, squareness=2.0)),
-    ("QUADRATO 200", dict(width_mm=200.0, length_mm=200.0, squareness=7.0)),
-    ("A4 210 × 297", dict(width_mm=210.0, length_mm=297.0, squareness=9.0)),
+    ("ELLISSE 180 × 300", _shape("ellisse", 180.0, 300.0)),
+    ("CERCHIO Ø 160", _shape("ellisse", 160.0, 160.0)),
+    ("OVOIDE 150 × 210", _shape("ellisse", 150.0, 210.0, taper=0.22)),
+    ("RETTANGOLO 200 × 280", _shape("rettangolo", 200.0, 280.0,
+                                    corner=12.0)),
+    ("A4 210 × 297", _shape("rettangolo", 210.0, 297.0, corner=3.0)),
+    ("TRAPEZIO 200 × 240", _shape("rettangolo", 200.0, 240.0, corner=8.0,
+                                  taper=0.25)),
+    ("ESAGONO 200", _shape("poligono", 200.0, 231.0, corner=6.0,
+                           sides=6)),
 )
+
+OUTLINE_BUTTONS = (
+    ("ellisse", "ELLISSE",
+     "Ellisse o cerchio; con il contorno si avvicina al rettangolo con "
+     "angoli morbidi (superellisse)."),
+    ("rettangolo", "RETTANGOLO",
+     "Rettangolo con angoli raccordati: il raggio degli angoli si sceglie "
+     "in millimetri, fino al profilo a pista."),
+    ("poligono", "POLIGONO",
+     "Poligono regolare da 3 a 12 lati, con un vertice verso l'alto, "
+     "adattato a larghezza e lunghezza, angoli raccordati."),
+)
+
+EDGE_BUTTONS = (
+    ("vivo", "SPIGOLO VIVO",
+     "Lo spigolo superiore resta a 90°."),
+    ("raccordo", "RACCORDO",
+     "Raccordo circolare: un quarto di cerchio del raggio scelto."),
+    ("ellittico", "RACCORDO ELLITTICO",
+     "Un quarto di ellisse: larghezza e altezza si scelgono separatamente. "
+     "Largo e basso dà un bordo che scende dolcemente; stretto e alto, un "
+     "bordo pieno e tondo."),
+    ("bisello", "BISELLO",
+     "Una faccia piana inclinata: larghezza e altezza ne danno "
+     "l'inclinazione (uguali: 45°)."),
+)
+
+POLYGON_NAMES = {3: "triangolo", 4: "rombo", 5: "pentagono", 6: "esagono",
+                 7: "ettagono", 8: "ottagono", 9: "ennagono", 10: "decagono",
+                 11: "endecagono", 12: "dodecagono"}
 
 STEPS = ("ORIGINE", "ONDE", "RILIEVO", "FORMA", "BORDO", "STAMPA")
 STEP_HELP = (
@@ -167,24 +213,27 @@ STEP_HELP = (
      "dell'archivio o un file. Nella striscia del segnale trascina la "
      "finestra chiara per scegliere il tratto che disegna il modello; il "
      "bordo destro la allarga o la stringe."),
-    ("Direzione delle onde",
-     "Sul quadrante le due famiglie di onde sono due direzioni, con i loro "
-     "fronti. Trascina una maniglia colorata per cambiare l'angolo fra le "
-     "famiglie; trascina in un punto libero per ruotarle insieme."),
+    ("Disposizione delle onde",
+     "La lastra in scala, con le due famiglie di onde e i loro fronti alla "
+     "distanza reale delle creste. Quadrati alle estremità: ruotano una "
+     "famiglia. Rombo: sposta le creste della famiglia lungo la sua "
+     "direzione (doppio clic: al centro). Cerchio sul ventaglio: lo apre o "
+     "lo chiude. Altrove: ruota entrambe. Gradi interi, a passi di 15° con "
+     "Maiusc; la rotella regola di un grado o di un millimetro."),
     ("Altezze del rilievo",
      "La sezione è il modello tagliato lungo la lunghezza. Le maniglie a "
-     "destra alzano le cime, abbassano le valli, spostano la quota media e "
-     "lo spessore minimo; quella a sinistra regola il bordo, quella in "
-     "basso il raccordo verso il bordo."),
+     "destra alzano le creste, abbassano le valli, spostano la quota media "
+     "e lo spessore minimo; quella a sinistra regola lo spessore al bordo, "
+     "quella in basso la transizione verso il bordo."),
     ("Forma della lastra",
-     "Scegli un formato o trascina le maniglie della pianta: quelle "
-     "azzurre cambiano larghezza e lunghezza, quella rosa porta il "
-     "contorno dall'ellisse al rettangolo."),
+     "Scegli il tipo di contorno e un formato, poi rifinisci sulla pianta: "
+     "maniglie azzurre per larghezza e lunghezza, rosa per gli angoli, "
+     "bianca per la rastremazione verso l'estremità superiore."),
     ("Bordo della lastra",
-     "Il bordo in sezione, in scala reale. Trascina la maniglia azzurra per "
-     "arrotondare lo spigolo superiore, la rosa per smussare a 45° lo "
-     "spigolo sul piano di stampa. Sotto: spessore al bordo, raccordo del "
-     "rilievo verso il bordo, spessore minimo."),
+     "Il bordo in sezione, in scala 1:1. Scegli il profilo dello spigolo "
+     "superiore; la maniglia quadrata azzurra ne regola la larghezza, "
+     "quella tonda l'altezza, la rosa il bisello di base. Sotto: spessore "
+     "al bordo, cornice piana, transizione del rilievo, spessore minimo."),
     ("Stampa",
      "Scegli la stampante per sapere se il modello entra nel piano, poi la "
      "risoluzione e il formato del file, ed esporta."),
@@ -217,9 +266,27 @@ def estimate_bytes(fmt: str, triangles: int) -> int:
 
 def _character_text(v: float) -> str:
     if abs(v) < 0.05:
-        return "naturali"
-    word = "aguzze" if v > 0 else "piene"
+        return "naturale"
+    word = "acute" if v > 0 else "ampie"
     return f"{word} {abs(v) * 100:.0f} %"
+
+
+def _shift_text(v: float) -> str:
+    if abs(v) < 0.25:
+        return "al centro"
+    return ("+ " if v > 0 else "− ") + mm(abs(v))
+
+
+def _taper_text(v: float) -> str:
+    if abs(v) < 0.005:
+        return "nessuna"
+    where = "verso l'alto" if v > 0 else "verso il basso"
+    return f"{abs(v) * 100:.0f} % {where}"
+
+
+def _sides_text(v: float) -> str:
+    n = int(round(v))
+    return f"{n} · {POLYGON_NAMES.get(n, '')}"
 
 
 def _contour_text(v: float) -> str:
@@ -231,69 +298,106 @@ def _contour_text(v: float) -> str:
     return f"{share * 100:.0f} % verso il rettangolo"
 
 
-# name -> (caption, units per unit, how it reads, help)
+# name -> (caption, units per unit, how it reads, help). A caption with
+# {a} or {b} takes the name of the first or second family; a value read
+# by None is read by the panel (it depends on other values).
 ROWS = {
-    "field_s": ("campo", 10, lambda v: number(v, 1) + " s",
+    "field_s": ("finestra temporale", 10, lambda v: number(v, 1) + " s",
                 "Quanti secondi di EEG attraversano la lastra nel senso "
                 "della lunghezza. Più secondi: onde più fitte e sottili. "
                 "Meno secondi: onde larghe e distese. Si regola anche "
                 "trascinando il bordo destro della finestra nel passo "
                 "ORIGINE."),
-    "fan_deg": ("ventaglio", 1, lambda v: f"{v:.0f}°",
+    "direction_deg": ("direzione media", 1, lambda v: f"{v:.0f}°",
+                      "La direzione a metà fra le due famiglie, dall'asse "
+                      "della larghezza in senso antiorario: 90° è lungo la "
+                      "lunghezza della lastra."),
+    "cross_deg": ("angolo di incrocio", 1, lambda v: f"{v:.0f}°",
+                  "L'angolo fra le due famiglie. A 0° sono parallele e si "
+                  "sommano; a 90° si incrociano ad angolo retto in una "
+                  "trama a scacchiera."),
+    "shift_a_mm": ("posizione {a}", 2, _shift_text,
+                   "Sposta le creste della prima famiglia lungo la sua "
+                   "direzione: decide dove cadono sulla lastra senza "
+                   "cambiarne la forma."),
+    "shift_b_mm": ("posizione {b}", 2, _shift_text,
+                   "Sposta le creste della seconda famiglia lungo la sua "
+                   "direzione: decide dove cadono sulla lastra senza "
+                   "cambiarne la forma."),
+    "fan_deg": ("apertura a ventaglio", 1, lambda v: f"{v:.0f}°",
                 "Quanto i canali di una famiglia si aprono a ventaglio "
                 "attorno alla sua direzione. Più apertura: creste più "
                 "spezzate e nodi più fitti. A zero le creste sono "
                 "parallele."),
-    "balance": ("equilibrio", 100, None,
+    "balance": ("bilanciamento", 100, None,
                 "Il peso delle due famiglie di onde. Al centro pesano "
                 "uguale; a un estremo l'altra famiglia scompare e restano "
                 "creste in una sola direzione."),
-    "warp_mm": ("irregolarità", 10,
+    "warp_mm": ("curvatura delle onde", 10,
                 lambda v: "onde rette" if v <= 0 else mm(v),
-                "Quanto le onde si piegano lungo la lastra. A zero sono "
+                "Quanto le onde si incurvano lungo la lastra. A zero sono "
                 "rette; con valori alti diventano curve morbide."),
     "mean_mm": ("quota media", 10, mm,
-                "L'altezza del rilievo a metà fra cime e valli, misurata "
+                "L'altezza del rilievo a metà fra creste e valli, misurata "
                 "dal piano di appoggio."),
-    "peaks_mm": ("cime", 10, lambda v: "+ " + mm(v),
-                 "Quanto salgono le cime più alte sopra la quota media."),
-    "valleys_mm": ("valli", 10, lambda v: "− " + mm(v),
+    "peaks_mm": ("altezza delle creste", 10, lambda v: "+ " + mm(v),
+                 "Quanto salgono le creste più alte sopra la quota media."),
+    "valleys_mm": ("profondità delle valli", 10, lambda v: "− " + mm(v),
                    "Quanto scendono le valli più profonde sotto la quota "
                    "media. Non scendono mai sotto lo spessore minimo."),
-    "character": ("profilo creste", 100, _character_text,
-                  "Verso «piene» le creste diventano larghe e arrotondate; "
-                  "verso «aguzze» il rilievo si abbassa e restano in "
+    "character": ("profilo delle creste", 100, _character_text,
+                  "Verso «ampie» le creste diventano larghe e arrotondate; "
+                  "verso «acute» il rilievo si abbassa e restano in "
                   "evidenza le creste più alte, strette."),
     "smooth_mm": ("levigatura", 10,
                   lambda v: "nessuna" if v <= 0 else mm(v),
-                  "Ammorbidisce la superficie: i dettagli più piccoli di "
-                  "questa misura si attenuano."),
+                  "Ammorbidisce il segnale prima del rilievo: i dettagli più "
+                  "piccoli di questa misura si attenuano."),
     "width_mm": ("larghezza", 1, lambda v: mm(v, 0),
-                 "La misura del modello lungo X."),
+                 "La misura del modello lungo X, nel punto più largo."),
     "length_mm": ("lunghezza", 1, lambda v: mm(v, 0),
                   "La misura del modello lungo Y."),
     "squareness": ("contorno", 10, _contour_text,
                    "Da ellisse (o cerchio, a lati uguali) a rettangolo con "
-                   "gli angoli arrotondati."),
+                   "gli angoli morbidi (superellisse)."),
+    "corner_mm": ("raggio degli angoli", 2, None,
+                  "Il raggio dei raccordi negli angoli del contorno. Il "
+                  "massimo è metà del lato più corto: un rettangolo diventa "
+                  "una pista, un poligono un cerchio."),
+    "sides": ("numero di lati", 1, _sides_text,
+              "I lati del poligono regolare, con un vertice verso l'alto; "
+              "il poligono è adattato a larghezza e lunghezza."),
+    "taper": ("rastremazione", 100, _taper_text,
+              "Restringe la lastra verso un'estremità: l'ellisse diventa un "
+              "ovoide, il rettangolo un trapezio. La larghezza resta quella "
+              "del punto più largo."),
     "rim_mm": ("spessore al bordo", 10, mm,
-               "Lo spessore della lastra lungo il contorno."),
-    "fade_mm": ("raccordo al bordo", 1,
-                lambda v: "nessuno" if v <= 0 else mm(v, 0),
-                "La fascia lungo il contorno in cui il rilievo scende allo "
-                "spessore del bordo. A zero il rilievo arriva fino al "
-                "contorno."),
-    "edge_round_mm": ("arrotondamento del bordo", 10, None,
-                      "Arrotonda lo spigolo superiore della lastra con un "
-                      "raccordo circolare di questo raggio. Il raggio non "
-                      "supera lo spessore al bordo meno lo spessore minimo: "
-                      "per un arrotondamento più ampio, alzare lo spessore "
-                      "al bordo."),
-    "base_chamfer_mm": ("smusso alla base", 10,
-                        lambda v: "nessuno" if v <= 0 else mm(v) + " a 45°",
-                        "Smussa a 45° lo spigolo inferiore, sul piano di "
+               "Lo spessore della lastra lungo il contorno, prima del "
+               "profilo dello spigolo."),
+    "border_mm": ("cornice piana", 2,
+                  lambda v: "nessuna" if v <= 0 else mm(v),
+                  "Una fascia lungo il contorno che resta piana, allo "
+                  "spessore del bordo: incornicia il rilievo."),
+    "fade_mm": ("transizione al bordo", 1,
+                lambda v: "nessuna" if v <= 0 else mm(v, 0),
+                "La fascia in cui il rilievo scende dolcemente allo "
+                "spessore del bordo (dopo la cornice, se c'è). A zero il "
+                "rilievo arriva fino al contorno."),
+    "edge_round_mm": ("raggio del raccordo", 10, None,
+                      "La misura del profilo dello spigolo superiore, in "
+                      "orizzontale. Il raccordo circolare non supera lo "
+                      "spessore al bordo meno lo spessore minimo: per un "
+                      "raggio più ampio, alzare lo spessore al bordo."),
+    "edge_drop_mm": ("altezza del profilo", 10, None,
+                     "Di quanto il profilo scende lungo la parete. Non "
+                     "supera lo spessore al bordo meno lo spessore "
+                     "minimo."),
+    "base_chamfer_mm": ("bisello di base", 10,
+                        lambda v: "nessuno" if v <= 0 else mm(v) + " × 45°",
+                        "Bisello a 45° sullo spigolo appoggiato al piano di "
                         "stampa. Compensa lo schiacciamento del primo strato "
-                        "(«piede d'elefante»): 0,4–0,8 mm bastano di "
-                        "solito."),
+                        "(«piede d'elefante»): di solito bastano "
+                        "0,4–0,8 mm."),
     "subdivision": ("suddivisione", 1,
                     lambda v: "nessuna" if v < 0.5 else
                     f"{int(round(v))} · maglia "
@@ -315,9 +419,11 @@ ROWS = {
                       "pesanti. Per un ugello da 0,4 mm bastano 0,6–1 mm."),
     "start_s": ("inizio", 10, lambda v: number(v, 1) + " s",
                 "Da quale punto del segnale si prendono le onde."),
-    "direction_deg": ("direzione", 1, lambda v: f"{v:.0f}°", ""),
-    "cross_deg": ("incrocio", 1, lambda v: f"{v:.0f}°", ""),
 }
+
+SHAPE_ROWS = {"ellisse": ("squareness",),
+              "rettangolo": ("corner_mm",),
+              "poligono": ("sides", "corner_mm")}
 
 
 class _Job:
@@ -399,6 +505,8 @@ class PrintPanel(QWidget):
         root.setContentsMargins(12, 10, 12, 10)
         root.setSpacing(14)
         self.rows: dict[str, SliderRow] = {}
+        self._forms: dict[str, QFormLayout] = {}
+        self._last_round = 3.0
         root.addWidget(self._build_left())
         root.addWidget(self._build_right(), 1)
 
@@ -483,20 +591,53 @@ class PrintPanel(QWidget):
         form.setVerticalSpacing(6)
         return form
 
+    def _reader(self, name: str):
+        """How a row's value reads."""
+        show = ROWS[name][2]
+        return show or {"balance": self._balance_text,
+                        "edge_round_mm": self._round_text,
+                        "edge_drop_mm": self._drop_text,
+                        "corner_mm": self._corner_text}[name]
+
+    def _caption(self, name: str) -> str:
+        caption = ROWS[name][0]
+        if name == "edge_round_mm" and self._params.edge_profile != \
+                "raccordo":
+            caption = "larghezza del profilo"
+        a, b = self.family_names()
+        return caption.format(a=a, b=b)
+
     def _row(self, form: QFormLayout, name: str) -> SliderRow:
-        caption, units, show, tip = ROWS[name]
+        _caption, units, _show, tip = ROWS[name]
+        caption = self._caption(name)
         lo, hi = ReliefParams.RANGES[name]
-        texts = {"balance": self._balance_text,
-                 "edge_round_mm": self._round_text}
-        row = SliderRow(lo, hi, units, show or texts[name], "", self)
+        row = SliderRow(lo, hi, units, self._reader(name), "", self)
         row.moved.connect(lambda v, n=name: self._set(n, v))
         form.addRow(caption, row.field)
         self.rows[name] = row
+        self._forms[name] = form
         label = form.labelForField(row.field)
         self.help.watch(row.field, caption, tip)
         if label is not None:
             self.help.watch(label, caption, tip)
         return row
+
+    def _choice_row(self, items, slot, group_name: str) -> tuple:
+        """A row of checkable buttons, one of them on."""
+        box = QWidget()
+        row = WrapRow(box, spacing=4, pin_last=False)
+        group = QButtonGroup(self)
+        buttons = {}
+        for key, text, tip in items:
+            b = QPushButton(text)
+            b.setObjectName("ModeButton")
+            b.setCheckable(True)
+            b.clicked.connect(lambda _c=False, k=key: slot(k))
+            group.addButton(b)
+            buttons[key] = b
+            row.addWidget(b)
+            self.help.watch(b, f"{group_name}: {text.lower()}", tip)
+        return box, buttons
 
     def _dim(self, text: str) -> QLabel:
         label = QLabel(text)
@@ -640,11 +781,25 @@ class PrintPanel(QWidget):
         self.dial.changed.connect(self._set)
         self.dial.finished.connect(self._commit_now)
         v.addWidget(self.dial)
-        self.help.watch(self.dial, "direzioni",
-                        "Le due famiglie di onde, con i loro fronti, sopra "
-                        "la sagoma della lastra. Trascina una maniglia "
-                        "colorata: cambia l'angolo fra le famiglie. "
-                        "Trascina in un punto libero: ruotano insieme.")
+        self.help.watch(self.dial, "disposizione delle onde",
+                        STEP_HELP[1][1])
+        form = self._form()
+        for name in ("direction_deg", "cross_deg", "shift_a_mm",
+                     "shift_b_mm"):
+            self._row(form, name)
+        v.addLayout(form)
+        centre = QPushButton("RIPORTA AL CENTRO")
+        centre.clicked.connect(
+            lambda: self._apply({"shift_a_mm": 0.0, "shift_b_mm": 0.0},
+                                caption="posizioni al centro"))
+        self.help.watch(centre, "riporta al centro",
+                        "Entrambe le famiglie tornano nella posizione di "
+                        "partenza, con il centro delle onde al centro della "
+                        "lastra.")
+        crow = QHBoxLayout()
+        crow.addWidget(centre)
+        crow.addStretch(1)
+        v.addLayout(crow)
         form = self._form()
         band = QComboBox()
         for key, (caption, _lo, _hi) in BANDS.items():
@@ -674,9 +829,9 @@ class PrintPanel(QWidget):
         self.help.watch(self.section, "sezione",
                         "Il modello tagliato lungo la lunghezza, con le "
                         "altezze ingrandite. Trascina le maniglie: a destra "
-                        "cime, quota media, valli e spessore minimo; a "
-                        "sinistra lo spessore del bordo; in basso la "
-                        "larghezza del raccordo verso il bordo.")
+                        "creste, quota media, valli e spessore minimo; a "
+                        "sinistra lo spessore al bordo; in basso la "
+                        "larghezza della transizione verso il bordo.")
         form = self._form()
         for name in ("mean_mm", "peaks_mm", "valleys_mm", "character",
                      "smooth_mm", "subdivision"):
@@ -686,13 +841,17 @@ class PrintPanel(QWidget):
 
     def _page_shape(self, page: QWidget) -> None:
         v = self._page_layout(page)
+        v.addWidget(self._dim("CONTORNO"))
+        box, self._kind_buttons = self._choice_row(
+            OUTLINE_BUTTONS, self._set_kind, "contorno")
+        v.addWidget(box)
+        v.addWidget(self._dim("FORMATI"))
         box = QWidget()
         shapes = WrapRow(box, spacing=4, pin_last=False)
         for caption, values in SHAPES:
             b = QPushButton(caption)
-            b.setObjectName("ModeButton")
-            b.clicked.connect(lambda _c=False, vals=values:
-                              self._apply(vals, caption=None))
+            b.clicked.connect(lambda _c=False, vals=values, c=caption:
+                              self._apply(vals, caption=c.lower()))
             shapes.addWidget(b)
             self.help.watch(b, "formato",
                             "Porta la lastra a questo formato; il rilievo "
@@ -705,29 +864,36 @@ class PrintPanel(QWidget):
         self.help.watch(self.plan, "pianta",
                         "La lastra vista dall'alto sul piano della "
                         "stampante (se scelta nel passo STAMPA). Maniglie "
-                        "azzurre: larghezza e lunghezza. Maniglia rosa: "
-                        "dall'ellisse al rettangolo.")
+                        "azzurre: larghezza e lunghezza. Rosa: gli angoli. "
+                        "Bianca: la rastremazione verso l'estremità "
+                        "superiore.")
         form = self._form()
-        for name in ("width_mm", "length_mm", "squareness"):
+        for name in ("width_mm", "length_mm", "squareness", "sides",
+                     "corner_mm", "taper"):
             self._row(form, name)
         v.addLayout(form)
         v.addStretch(1)
 
     def _page_edge(self, page: QWidget) -> None:
         v = self._page_layout(page)
+        v.addWidget(self._dim("PROFILO DELLO SPIGOLO SUPERIORE"))
+        box, self._profile_buttons = self._choice_row(
+            EDGE_BUTTONS, self._set_profile, "profilo")
+        v.addWidget(box)
         self.edge = EdgeDetail()
         self.edge.changed.connect(self._set)
         self.edge.finished.connect(self._commit_now)
         v.addWidget(self.edge)
-        self.help.watch(self.edge, "bordo",
-                        "Il bordo della lastra in sezione, in scala reale. "
-                        "La maniglia azzurra è il raggio dell'arrotondamento "
-                        "dello spigolo superiore; la rosa è lo smusso a 45° "
-                        "alla base. Fra i due resta sempre almeno mezzo "
-                        "millimetro di parete diritta.")
+        self.help.watch(self.edge, "sezione del bordo",
+                        "Il bordo della lastra in sezione, in scala 1:1. "
+                        "Maniglia quadrata azzurra: larghezza del profilo "
+                        "superiore; tonda: la sua altezza (raccordo "
+                        "ellittico e bisello); rosa: il bisello di base. "
+                        "Fra i due profili resta sempre almeno mezzo "
+                        "millimetro di parete verticale.")
         form = self._form()
-        for name in ("edge_round_mm", "base_chamfer_mm", "rim_mm", "fade_mm",
-                     "min_mm"):
+        for name in ("edge_round_mm", "edge_drop_mm", "base_chamfer_mm",
+                     "rim_mm", "border_mm", "fade_mm", "min_mm"):
             self._row(form, name)
         v.addLayout(form)
         v.addStretch(1)
@@ -902,24 +1068,38 @@ class PrintPanel(QWidget):
         wa, wb = min(1.0, 1.0 + v), min(1.0, 1.0 - v)
         return f"{a} {wa * 100:.0f} % · {b} {wb * 100:.0f} %"
 
+    def _probe(self, name: str, v: float) -> tuple[float, float]:
+        probe = ReliefParams(**self._params.to_dict())
+        setattr(probe, name, v)
+        return edge_profile_dims(probe.clamped())
+
     def _round_text(self, v: float) -> str:
-        """The rounded edge's radius; when the rim is too thin for it, the
-        radius actually made."""
+        """The top profile's width (a fillet's radius); when the rim is too
+        thin for it, the size actually made."""
         if v <= 0.0:
             return "spigolo vivo"
-        probe = ReliefParams(**self._params.to_dict())
-        probe.edge_round_mm = v
-        made = effective_round(probe.clamped())
+        made, _h = self._probe("edge_round_mm", v)
         if made < v - 0.05:
             return f"{mm(made)} (massimo con questo bordo)"
         return mm(v)
 
+    def _drop_text(self, v: float) -> str:
+        _w, made = self._probe("edge_drop_mm", v)
+        if made < v - 0.05:
+            return f"{mm(made)} (massimo con questo bordo)"
+        return mm(v)
+
+    def _corner_text(self, v: float) -> str:
+        top = max_corner(self._params)
+        if v > top + 0.25:
+            return f"{mm(top)} (massimo con queste misure)"
+        if v < 1.0:
+            return "minimo, 1 mm"
+        return mm(v)
+
     def _caption_value(self, name: str, value) -> str:
         if name in ROWS:
-            caption, _u, show, _t = ROWS[name]
-            show = show or {"balance": self._balance_text,
-                            "edge_round_mm": self._round_text}[name]
-            return f"{caption}  {show(value)}"
+            return f"{self._caption(name)}  {self._reader(name)(value)}"
         if name == "band":
             return "banda  " + BANDS[value][0]
         return ""
@@ -948,6 +1128,31 @@ class PrintPanel(QWidget):
         self._sync_all()
         self._changed(reframe=True)
         self._commit_now()
+
+    def _set_kind(self, kind: str) -> None:
+        """A kind of outline: the plate keeps its size."""
+        self._apply({"outline_kind": kind}, caption=f"contorno: {kind}")
+
+    def edge_mode(self) -> str:
+        p = self._params
+        return "vivo" if p.edge_round_mm <= 0.0 else p.edge_profile
+
+    def _set_profile(self, mode: str) -> None:
+        """A profile of the top edge. A sharp edge keeps the last width,
+        to come back to it."""
+        p = self._params
+        if mode == "vivo":
+            if p.edge_round_mm > 0:
+                self._last_round = p.edge_round_mm
+            self._apply({"edge_round_mm": 0.0}, caption="spigolo vivo")
+            return
+        values = {"edge_profile": mode}
+        if p.edge_round_mm <= 0.0:
+            values["edge_round_mm"] = self._last_round
+        caption = {"raccordo": "raccordo circolare",
+                   "ellittico": "raccordo ellittico",
+                   "bisello": "bisello"}[mode]
+        self._apply(values, caption=caption)
 
     def _set_source(self, source: str) -> None:
         if self._loading or not source:
@@ -1222,30 +1427,68 @@ class PrintPanel(QWidget):
             self._variant.setValue(p.variant)
         finally:
             self._loading = False
+        shape = outline_for(p).points(200)
         self.dial.set_values(p.direction_deg, p.cross_deg, p.fan_deg,
                              p.width_mm, p.length_mm, p.squareness,
-                             self.family_names())
+                             self.family_names(), shape=shape,
+                             shifts=(p.shift_a_mm, p.shift_b_mm),
+                             spacing=self._crest_spacing())
         self.section.set_values(length_mm=p.length_mm, mean_mm=p.mean_mm,
                                 peaks_mm=p.peaks_mm,
                                 valleys_mm=p.valleys_mm, min_mm=p.min_mm,
                                 rim_mm=p.rim_mm, fade_mm=p.fade_mm,
-                                base_chamfer_mm=p.base_chamfer_mm)
+                                border_mm=p.border_mm,
+                                base_chamfer_mm=effective_chamfer(p))
         fits = True
         if self._report is not None and self.bed() is not None:
             fits = self._report.bed_fit != "no"
-        self.plan.set_values(p.width_mm, p.length_mm, p.squareness,
-                             self.bed(), fits)
+        self.plan.set_values(p, self.bed(), fits)
+        self._sync_choices()
         self.timeline.set_window(p.start_s, p.field_s)
         self._crests.setText(self._crest_text())
         self.presets.set_current(self.current_preset())
+
+    def _crest_spacing(self) -> float:
+        p = self._params
+        _c, lo, hi = BANDS[p.band]
+        crests = max(1.0, (lo + hi) / 2.0 * p.field_s)
+        return max(p.width_mm, p.length_mm) / crests
 
     def _crest_text(self) -> str:
         p = self._params
         _c, lo, hi = BANDS[p.band]
         crests = max(1.0, (lo + hi) / 2.0 * p.field_s)
-        spacing = p.length_mm / crests
         return (f"Circa {crests:.0f} creste per famiglia lungo la lastra, "
-                f"una ogni {mm(spacing, 0)} circa.")
+                f"una ogni {mm(self._crest_spacing(), 0)} circa.")
+
+    def _sync_choices(self) -> None:
+        """The kind and profile buttons, the rows that act (the others are
+        hidden, never shown switched off) and the captions that depend on
+        other values."""
+        p = self._params
+        for key, b in self._kind_buttons.items():
+            b.setChecked(key == p.outline_kind)
+        mode = self.edge_mode()
+        for key, b in self._profile_buttons.items():
+            b.setChecked(key == mode)
+        shown = set(SHAPE_ROWS[p.outline_kind])
+        state = {name: name in shown
+                 for name in ("squareness", "corner_mm", "sides")}
+        state["edge_round_mm"] = mode != "vivo"
+        state["edge_drop_mm"] = mode in ("ellittico", "bisello")
+        captions = {name: self._caption(name)
+                    for name in ("edge_round_mm", "shift_a_mm",
+                                 "shift_b_mm")}
+        # Only what changed: a new layout at every step of a drag costs.
+        if (state, captions) == getattr(self, "_choices_shown", None):
+            return
+        self._choices_shown = (state, captions)
+        for name, on in state.items():
+            self._forms[name].setRowVisible(self.rows[name].field, on)
+        for name, text in captions.items():
+            label = self._forms[name].labelForField(self.rows[name].field)
+            if label is not None:
+                label.setText(text)
 
     def _sync_all(self) -> None:
         self._loading = True
@@ -1333,9 +1576,11 @@ class PrintPanel(QWidget):
         b = self._params.length_mm / 2.0
         p = self._params.clamped()
         sel = s <= 0.0
-        self.edge.set_profile(s[sel] + b, z[sel], p.edge_round_mm,
-                              effective_round(p), p.base_chamfer_mm,
-                              effective_chamfer(p))
+        w, h = edge_profile_dims(p)
+        self.edge.set_profile(s[sel] + b, z[sel], p.edge_round_mm, w,
+                              p.base_chamfer_mm, effective_chamfer(p),
+                              profile=p.edge_profile, drop_mm=p.edge_drop_mm,
+                              drop_made=h, edge_top=edge_height(p))
 
     def _section(self, builder: Builder, p: ReliefParams, waves, quality):
         """The model cut along its length (x = 0), with the rounded edge
@@ -1346,7 +1591,7 @@ class PrintPanel(QWidget):
         near = np.linspace(0.0, min(50.0, b / 2.0), 240)
         s = np.unique(np.concatenate([np.linspace(-b, b, 360),
                                       -b + near, b - near]))
-        edge = b - np.abs(s)
+        edge = outline_for(p).edge_distance(np.zeros_like(s), s)
         if p.subdivision > 0:
             net = builder.net(p, waves, quality)
             z = net.evaluate(p, np.zeros_like(s), s)
@@ -1450,6 +1695,7 @@ class PrintPanel(QWidget):
             for n, val in overrides.items():
                 setattr(q, n, val)
             q.width_mm, q.length_mm, q.squareness = 180.0, 300.0, 2.0
+            q.outline_kind, q.taper = "ellisse", 0.0
             q.resolution_mm = 3.0
             mesh, _k = builder.build(q, waves, DRAFT)
             img = top_image(mesh, 0.6)
@@ -1486,6 +1732,7 @@ class PrintPanel(QWidget):
             self.timeline.set_traces(*job.traces)
         if job.plan is not None:
             self.plan.set_image(job.plan)
+            self.dial.set_image(job.plan)
         if job.thumbs:
             self._thumb_source = (job.params.source, job.params.variant)
             for key, img in job.thumbs.items():
@@ -1541,9 +1788,7 @@ class PrintPanel(QWidget):
             lines.append(bed_line)
         self._report_label.setText("<br>".join(lines))
         fits = r.bed_fit != "no" if bed is not None else True
-        p = self._params
-        self.plan.set_values(p.width_mm, p.length_mm, p.squareness,
-                             self.bed(), fits)
+        self.plan.set_values(self._params, self.bed(), fits)
 
     @property
     def report(self):

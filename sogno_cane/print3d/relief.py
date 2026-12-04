@@ -17,15 +17,17 @@ The pipeline, all in millimetres:
 2. the field: on a regular raster over the plate, each channel's signal
    read at the point's position along its direction (``field_s`` seconds
    over the length of the plate), summed per family and weighted by the
-   balance; the coordinates are first bent by a slow random warp, so the
-   ridges are not ruled lines;
+   balance; each family can be shifted along its direction (where its
+   crests fall); the coordinates are first bent by a slow random warp, so
+   the ridges are not ruled lines;
 3. smoothing (Gaussian, in mm), then a robust scale (99.5th percentile),
    a soft limit and the exact scale to [-1, 1] over the plate, and the
    character curve (rounder or sharper crests);
 4. heights: crests rise up to ``peaks_mm`` over the mean level, valleys
-   sink down to ``valleys_mm`` under it; near the outline the relief
-   blends into the rim height over ``fade_mm``; nowhere thinner than
-   ``min_mm``.
+   sink down to ``valleys_mm`` under it; a flat border ``border_mm`` wide
+   stays at the rim height, then the relief rises from it over
+   ``fade_mm``; nowhere thinner than ``min_mm``; the top edge takes its
+   profile (fillet, elliptical fillet or bevel).
 """
 from __future__ import annotations
 
@@ -46,6 +48,10 @@ BANDS: dict[str, tuple[str, float, float]] = {
 }
 
 SIMULATED = ("sim:uomo+cane", "sim:uomo", "sim:cane")
+OUTLINE_KINDS = ("ellisse", "rettangolo", "poligono")
+EDGE_PROFILES = ("raccordo", "ellittico", "bisello")
+"""The top edge: a circular fillet (radius), an elliptical one (width and
+height apart) or a straight bevel (width and height)."""
 SIM_SECONDS = 90.0           # simulated EEG per variant
 
 
@@ -64,6 +70,8 @@ class ReliefParams:
     fan_deg: float = 20.0
     balance: float = 0.0
     warp_mm: float = 8.0
+    shift_a_mm: float = 0.0
+    shift_b_mm: float = 0.0
     # The relief.
     mean_mm: float = 13.0
     peaks_mm: float = 6.0
@@ -71,13 +79,20 @@ class ReliefParams:
     character: float = 0.0
     smooth_mm: float = 1.5
     # The plate.
+    outline_kind: str = "ellisse"
     width_mm: float = 180.0
     length_mm: float = 300.0
     squareness: float = 2.0
+    corner_mm: float = 20.0
+    sides: int = 6
+    taper: float = 0.0
     rim_mm: float = 4.0
+    border_mm: float = 0.0
     fade_mm: float = 25.0
     min_mm: float = 2.0
+    edge_profile: str = "raccordo"
     edge_round_mm: float = 0.0
+    edge_drop_mm: float = 2.0
     base_chamfer_mm: float = 0.0
     # The mesh.
     resolution_mm: float = 0.8
@@ -92,6 +107,8 @@ class ReliefParams:
         "fan_deg": (0.0, 30.0),
         "balance": (-1.0, 1.0),
         "warp_mm": (0.0, 30.0),
+        "shift_a_mm": (-150.0, 150.0),
+        "shift_b_mm": (-150.0, 150.0),
         "mean_mm": (3.0, 40.0),
         "peaks_mm": (0.0, 25.0),
         "valleys_mm": (0.0, 25.0),
@@ -100,10 +117,15 @@ class ReliefParams:
         "width_mm": (30.0, 400.0),
         "length_mm": (30.0, 400.0),
         "squareness": (2.0, 10.0),
+        "corner_mm": (0.0, 200.0),
+        "sides": (3, 12),
+        "taper": (-0.5, 0.5),
         "rim_mm": (1.0, 30.0),
+        "border_mm": (0.0, 40.0),
         "fade_mm": (0.0, 80.0),
         "min_mm": (0.6, 10.0),
-        "edge_round_mm": (0.0, 15.0),
+        "edge_round_mm": (0.0, 25.0),
+        "edge_drop_mm": (0.2, 15.0),
         "base_chamfer_mm": (0.0, 3.0),
         "resolution_mm": (0.3, 3.0),
         "subdivision": (0, 3),
@@ -123,6 +145,10 @@ class ReliefParams:
             setattr(out, name, kind(min(hi, max(lo, value))))
         if out.band not in BANDS:
             out.band = ReliefParams.band
+        if out.outline_kind not in OUTLINE_KINDS:
+            out.outline_kind = ReliefParams.outline_kind
+        if out.edge_profile not in EDGE_PROFILES:
+            out.edge_profile = ReliefParams.edge_profile
         if not isinstance(out.source, str) or not out.source:
             out.source = ReliefParams.source
         return out
@@ -384,7 +410,9 @@ def raster_step(params: ReliefParams) -> float:
 
 FIELD_KEYS = ("source", "variant", "start_s", "band", "field_s",
               "direction_deg", "cross_deg", "fan_deg", "balance", "warp_mm",
-              "smooth_mm", "width_mm", "length_mm", "squareness")
+              "shift_a_mm", "shift_b_mm", "smooth_mm", "outline_kind",
+              "width_mm", "length_mm", "squareness", "corner_mm", "sides",
+              "taper")
 """The parameters the field depends on; the others act on the heights."""
 
 
@@ -409,9 +437,15 @@ def compute_field(params: ReliefParams, waves: Waves,
     span = 2.0 * half / speed
     lo, hi = BANDS[p.band][1], BANDS[p.band][2]
     fams = []
-    for sig, base in ((waves.family_a, p.direction_deg + p.cross_deg / 2.0),
-                      (waves.family_b, p.direction_deg - p.cross_deg / 2.0)):
-        seg = _segment(sig, waves.rate, p.start_s, span, (lo, hi))
+    for sig, base, shift in (
+            (waves.family_a, p.direction_deg + p.cross_deg / 2.0,
+             p.shift_a_mm),
+            (waves.family_b, p.direction_deg - p.cross_deg / 2.0,
+             p.shift_b_mm)):
+        # A shift moves the family's crests along its direction: the
+        # signal is read that much earlier (or later).
+        seg = _segment(sig, waves.rate, p.start_s - shift / speed, span,
+                       (lo, hi))
         m = seg.shape[1]
         t_axis = np.arange(len(seg)) / waves.rate
         total = np.zeros_like(gx)
@@ -430,7 +464,8 @@ def compute_field(params: ReliefParams, waves: Waves,
     r = wa * fams[0] + wb * fams[1]
     r = _gaussian(r, p.smooth_mm / step)
 
-    inside = radius_ratio(gx, gy, a, b, p.squareness) <= 1.0
+    from sogno_cane.print3d.shape import outline_for
+    inside = outline_for(p).ratio(gx, gy) <= 1.0
     vals = np.abs(r[inside]) if inside.any() else np.abs(r).ravel()
     scale = float(np.percentile(vals, 99.5)) if vals.size else 1.0
     r = np.tanh(r / max(scale, 1e-12))
@@ -463,29 +498,58 @@ def effective_chamfer(params: ReliefParams) -> float:
     return float(max(0.0, min(params.base_chamfer_mm, room)))
 
 
-def effective_round(params: ReliefParams) -> float:
-    """The radius of the rounded top edge actually made: the edge keeps
-    the minimum thickness and a short straight wall above the chamfer."""
+def edge_room(params: ReliefParams) -> float:
+    """How far the top edge may come down: it keeps the minimum thickness
+    and a short straight wall above the chamfer."""
     p = params
-    room = edge_height(p) - max(p.min_mm,
-                                effective_chamfer(p) + WALL_MIN_MM)
-    return float(max(0.0, min(p.edge_round_mm, room)))
+    return max(0.0, edge_height(p) - max(p.min_mm,
+                                         effective_chamfer(p) + WALL_MIN_MM))
+
+
+def edge_profile_dims(params: ReliefParams) -> tuple[float, float]:
+    """(width, height) of the top edge's profile actually made: a circular
+    fillet has both equal to its radius (limited by the room under the
+    edge); an elliptical fillet and a bevel keep their width and are
+    limited in height."""
+    p = params
+    w = max(0.0, float(p.edge_round_mm))
+    room = edge_room(p)
+    if w <= 1e-6 or room <= 1e-6:
+        return 0.0, 0.0
+    if p.edge_profile == "raccordo":
+        r = min(w, room)
+        return r, r
+    return w, min(float(p.edge_drop_mm), room)
+
+
+def effective_round(params: ReliefParams) -> float:
+    """The width of the top edge's profile actually made (for a circular
+    fillet: its radius)."""
+    return edge_profile_dims(params)[0]
+
+
+def effective_drop(params: ReliefParams) -> float:
+    """How far the top edge's profile comes down at the outline."""
+    return edge_profile_dims(params)[1]
 
 
 def round_edge(params: ReliefParams, z: np.ndarray,
                edge_mm: np.ndarray) -> np.ndarray:
-    """The top edge rounded with radius r: within r of the outline the
-    height is pulled towards rim - r along a quarter circle, so where the
-    relief has come down to the rim the edge is an exact fillet. A blend
-    of two heights that both respect the minimum thickness, so the
-    minimum holds."""
-    r = effective_round(params)
+    """The top edge profiled: within the profile's width w of the outline
+    the height is pulled towards rim - h along a quarter circle (or
+    ellipse), or a straight line for a bevel; where the relief has come
+    down to the rim the edge is the exact profile. A blend of two heights
+    that both respect the minimum thickness, so the minimum holds."""
+    w, h = edge_profile_dims(params)
     z = np.asarray(z, dtype=np.float64)
-    if r <= 1e-6:
+    if w <= 1e-6 or h <= 1e-6:
         return z
-    d = np.clip(np.asarray(edge_mm, dtype=np.float64), 0.0, r)
-    g = np.sqrt(np.clip(1.0 - (1.0 - d / r) ** 2, 0.0, 1.0))
-    low = edge_height(params) - r
+    t = np.clip(np.asarray(edge_mm, dtype=np.float64), 0.0, w) / w
+    if params.edge_profile == "bisello":
+        g = t
+    else:
+        g = np.sqrt(np.clip(1.0 - (1.0 - t) ** 2, 0.0, 1.0))
+    low = edge_height(params) - h
     return low + (z - low) * g
 
 
@@ -502,19 +566,21 @@ def heights_from(params: ReliefParams, r: np.ndarray,
     p = params.clamped()
     r = character_curve(r, p.character)
     rel = np.where(r >= 0.0, p.peaks_mm * r, p.valleys_mm * r)
+    e = np.asarray(edge_mm) - p.border_mm
     if p.fade_mm > 1e-6:
-        u = np.clip(np.asarray(edge_mm) / p.fade_mm, 0.0, 1.0)
+        u = np.clip(e / p.fade_mm, 0.0, 1.0)
         w = u * u * (3.0 - 2.0 * u)
     else:
-        w = (np.asarray(edge_mm) > 1e-9).astype(np.float64)
+        w = (e > 1e-9).astype(np.float64)
     z = p.rim_mm + w * (p.mean_mm - p.rim_mm + rel)
     return soft_floor(z, p.min_mm)
 
 
 __all__ = [
     "BANDS", "Field", "ReliefParams", "SIMULATED", "WALL_MIN_MM", "Waves",
-    "bandpass", "edge_height", "effective_chamfer", "effective_round",
-    "round_edge",
+    "EDGE_PROFILES", "OUTLINE_KINDS",
+    "bandpass", "edge_height", "edge_profile_dims", "edge_room",
+    "effective_chamfer", "effective_drop", "effective_round", "round_edge",
     "FIELD_KEYS", "character_curve", "compute_field", "heights",
     "heights_from", "outline", "pair_waves",
     "perimeter", "radius_ratio", "raster_step", "simulated_waves",

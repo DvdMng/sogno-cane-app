@@ -2,12 +2,13 @@
 
 A change to a control redoes only the stages it touches:
 
-* the heights (cime, valli, quota media, profilo creste, bordo, raccordo,
-  spessore minimo): a few milliseconds, the field and the mesh are kept;
-* the field (sorgente, banda, campo, direzioni, ventaglio, equilibrio,
-  irregolarità, levigatura): read again on a coarser raster while a
+* the heights (creste, valli, quota media, profilo delle creste, bordo,
+  cornice, transizione, spessore minimo): a few milliseconds, the field and the mesh are kept;
+* the field (sorgente, banda, finestra, direzioni, posizione delle
+  famiglie, ventaglio, bilanciamento, curvatura, levigatura): read again on a coarser raster while a
   control is moving (``DRAFT``), at full detail when it stops;
-* the topology (larghezza, lunghezza, contorno, risoluzione).
+* the topology (contorno, larghezza, lunghezza, angoli, lati,
+  rastremazione, profilo del bordo, bisello, risoluzione).
 
 The checks that depend only on the topology (closed, manifold, no folds,
 no degenerate triangles) are made once per topology; the rest of the
@@ -47,6 +48,7 @@ from sogno_cane.print3d.solid import (
     top_heights,
     topology_for,
 )
+from sogno_cane.print3d.shape import outline_for
 
 DRAFT = "bozza"
 PREVIEW = "anteprima"
@@ -119,8 +121,7 @@ class Builder:
 
     def topology(self, params: ReliefParams, res: float) -> tuple[tuple,
                                                                   Topology]:
-        key = (round(params.width_mm, 4), round(params.length_mm, 4),
-               round(params.squareness, 4), round(res, 4),
+        key = (outline_for(params).key, round(res, 4),
                edge_band(params),
                round(effective_chamfer(params), 4))
         topo = self._get(self._topos, key)

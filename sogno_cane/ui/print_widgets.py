@@ -869,7 +869,7 @@ class EdgeDetail(_Draggable):
         if self.profile == "ellittico":
             text = f"raccordo ellittico {w} × {h} mm"
         elif self.profile == "bisello":
-            text = f"bisello superiore {w} × {h} mm"
+            text = f"faccia inclinata {w} × {h} mm"
         else:
             text = f"raccordo R {w} mm"
         limited = self.round_made < self.round_mm - 0.05 or (
@@ -881,7 +881,7 @@ class EdgeDetail(_Draggable):
     def _chamfer_label(self) -> str:
         if self.chamfer_made <= 1e-6:
             return "base: spigolo vivo"
-        return f"bisello di base {num(self.chamfer_made)} mm × 45°"
+        return f"rientro alla base {num(self.chamfer_made)} mm a 45°"
 
 
 # ---------------------------------------------------------------------- #

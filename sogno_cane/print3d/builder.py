@@ -8,7 +8,7 @@ A change to a control redoes only the stages it touches:
   famiglie, ventaglio, bilanciamento, curvatura, levigatura): read again on a coarser raster while a
   control is moving (``DRAFT``), at full detail when it stops;
 * the topology (contorno, larghezza, lunghezza, angoli, lati,
-  rastremazione, profilo del bordo, bisello, risoluzione).
+  rastremazione, profilo del bordo, rientro alla base, risoluzione).
 
 The checks that depend only on the topology (closed, manifold, no folds,
 no degenerate triangles) are made once per topology; the rest of the

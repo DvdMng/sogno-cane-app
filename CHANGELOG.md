@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.10.4 — STAMPA 3D: terminologia del bordo
+
+- «Bisello» sostituito da termini descrittivi:
+  - il profilo superiore piano si chiama **faccia inclinata** (larghezza ×
+    altezza);
+  - lo spigolo sul piano di stampa si chiama **rientro alla base** (misura
+    a 45°).
+- I parametri salvati con la 0.10.3 si ricaricano identici.
+
+Test: +1, **420 totali**.
+
 ## 0.10.3 — STAMPA 3D: contorni rettangolari e poligonali, profili del bordo, posizione delle onde
 
 - **Forma (passo FORMA).** Oltre all'ellisse, due nuovi tipi di contorno:

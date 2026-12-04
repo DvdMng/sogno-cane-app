@@ -1109,3 +1109,26 @@ def test_dial_moves_each_family_and_snaps(app, tmp_path):
     panel._apply({"shift_a_mm": 0.0, "shift_b_mm": 0.0})
     assert panel.params.shift_b_mm == 0.0
     panel.close()
+
+
+def test_the_tab_uses_the_chosen_terms(app, tmp_path):
+    """No word Davide asked to replace appears anywhere in the tab."""
+    from PySide6.QtWidgets import QAbstractButton, QLabel
+
+    from sogno_cane.ui import print_panel as pp
+
+    panel = _shown_panel(app, tmp_path)
+    panel._set_profile("bisello")
+    panel._set("base_chamfer_mm", 0.6)
+    texts = [w.text() for w in panel.findChildren(QLabel)]
+    texts += [w.text() for w in panel.findChildren(QAbstractButton)]
+    texts += [t for k in pp.ROWS.values() for t in (k[0], k[3])]
+    texts += [t for _k, c, h in pp.EDGE_BUTTONS for t in (c, h)]
+    texts += [t for pair in pp.STEP_HELP for t in pair]
+    texts += [panel.edge._round_label(), panel.edge._chamfer_label()]
+    joined = " ".join(texts).lower()
+    for word in ("smuss", "bisell", "aguzz", "arrotondament"):
+        assert word not in joined, word
+    assert "faccia inclinata" in panel.edge._round_label()
+    assert "rientro alla base" in panel.edge._chamfer_label()
+    panel.close()

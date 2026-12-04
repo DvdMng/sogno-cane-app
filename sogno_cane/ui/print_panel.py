@@ -197,9 +197,9 @@ EDGE_BUTTONS = (
      "Un quarto di ellisse: larghezza e altezza si scelgono separatamente. "
      "Largo e basso dà un bordo che scende dolcemente; stretto e alto, un "
      "bordo pieno e tondo."),
-    ("bisello", "BISELLO",
-     "Una faccia piana inclinata: larghezza e altezza ne danno "
-     "l'inclinazione (uguali: 45°)."),
+    ("bisello", "FACCIA INCLINATA",
+     "Lo spigolo tagliato da una faccia piana: larghezza e altezza ne "
+     "danno l'inclinazione (uguali: 45°)."),
 )
 
 POLYGON_NAMES = {3: "triangolo", 4: "rombo", 5: "pentagono", 6: "esagono",
@@ -232,7 +232,7 @@ STEP_HELP = (
     ("Bordo della lastra",
      "Il bordo in sezione, in scala 1:1. Scegli il profilo dello spigolo "
      "superiore; la maniglia quadrata azzurra ne regola la larghezza, "
-     "quella tonda l'altezza, la rosa il bisello di base. Sotto: spessore "
+     "quella tonda l'altezza, la rosa il rientro alla base. Sotto: spessore "
      "al bordo, cornice piana, transizione del rilievo, spessore minimo."),
     ("Stampa",
      "Scegli la stampante per sapere se il modello entra nel piano, poi la "
@@ -392,10 +392,11 @@ ROWS = {
                      "Di quanto il profilo scende lungo la parete. Non "
                      "supera lo spessore al bordo meno lo spessore "
                      "minimo."),
-    "base_chamfer_mm": ("bisello di base", 10,
-                        lambda v: "nessuno" if v <= 0 else mm(v) + " × 45°",
-                        "Bisello a 45° sullo spigolo appoggiato al piano di "
-                        "stampa. Compensa lo schiacciamento del primo strato "
+    "base_chamfer_mm": ("rientro alla base", 10,
+                        lambda v: "nessuno" if v <= 0 else mm(v) + " a 45°",
+                        "Lo spigolo appoggiato al piano di stampa rientra a "
+                        "45° di questa misura: compensa lo schiacciamento "
+                        "del primo strato "
                         "(«piede d'elefante»): di solito bastano "
                         "0,4–0,8 mm."),
     "subdivision": ("suddivisione", 1,
@@ -888,7 +889,7 @@ class PrintPanel(QWidget):
                         "Il bordo della lastra in sezione, in scala 1:1. "
                         "Maniglia quadrata azzurra: larghezza del profilo "
                         "superiore; tonda: la sua altezza (raccordo "
-                        "ellittico e bisello); rosa: il bisello di base. "
+                        "ellittico e faccia inclinata); rosa: il rientro alla base. "
                         "Fra i due profili resta sempre almeno mezzo "
                         "millimetro di parete verticale.")
         form = self._form()
@@ -1151,7 +1152,7 @@ class PrintPanel(QWidget):
             values["edge_round_mm"] = self._last_round
         caption = {"raccordo": "raccordo circolare",
                    "ellittico": "raccordo ellittico",
-                   "bisello": "bisello"}[mode]
+                   "bisello": "faccia inclinata"}[mode]
         self._apply(values, caption=caption)
 
     def _set_source(self, source: str) -> None:
